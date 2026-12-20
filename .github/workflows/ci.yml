@@ -1,0 +1,26 @@
+name: ci
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run every test program, compare with GnuCOBOL's output
+        run: python3 tests/run.py -v
+      - name: The HTCPCP pot compiles to a static binary that answers
+        run: |
+          python3 cobasm.py examples/pot.cbl -o pot
+          file pot
+          ./pot & sleep 0.5
+          printf 'BREW /pot-0 HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nstart' \
+            | timeout 5 nc -q1 127.0.0.1 8080 | tee answer.txt
+          grep -q "418 I'm a teapot" answer.txt
+  gnucobol:
+    # the expected outputs must still be what GnuCOBOL 3.2 prints
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/gnucobol.sh && git diff --exit-code tests/progs
