@@ -89,8 +89,9 @@ async function start() {
   }
   async function open(name) {
     const e = list.find(e => e.name === name) ?? list[0];
-    at.example = e.name; el('example').value = e.name;
+    const mine = at.opening = {}; at.example = e.name; el('example').value = e.name;
     const it = await get(`examples/${e.name}.json`, 'json');
+    if (mine !== at.opening) return;                                 // another was chosen while this one was on its way
     cobol.text = it.cobol; at.speed = e.speed; pace(); el('about').textContent = e.about;
     await build(it, { input: it.input ?? null });
     if (at.tab === 'asm' && !e.input) show(at.tab);

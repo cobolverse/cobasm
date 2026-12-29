@@ -25,17 +25,19 @@ if (shots) await mkdir(shots, { recursive: true });
 
 const angle = process.env.ANGLE ?? 'swiftshader', own = [process.env.CHROME, '/usr/bin/google-chrome', 'C:/Program Files/Google/Chrome/Application/chrome.exe'].find(p => p && existsSync(p));
 const browser = await chromium.launch({ ...(own ? { executablePath: own } : {}), args: [`--use-angle=${angle}`, '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+// A driver in software on a busy machine takes seconds for what a graphics card does in none.
+const PATIENCE = 120_000;
 let failed = 0;
 const check = (what, ok, more = '') => { if (!ok) failed++; console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}${ok || more === '' ? '' : `: ${typeof more === 'string' ? more : JSON.stringify(more)}`}`); };
 
 async function visit(name, path, options, steps) {
   if (process.env.ONLY && !process.env.ONLY.split(',').includes(name)) return;
   const context = await browser.newContext(options), page = await context.newPage(), wrong = [];
-  page.setDefaultTimeout(60_000);
+  page.setDefaultTimeout(PATIENCE);
   page.on('pageerror', e => wrong.push(e.message)); page.on('console', m => { if (m.type() === 'error') wrong.push(m.text()); });
   if (process.env.PYODIDE) await context.route('https://cdn.jsdelivr.net/pyodide/**', async r => r.fulfill({ body: await readFile(join(process.env.PYODIDE, r.request().url().split('/').pop())), headers: { 'access-control-allow-origin': '*', 'content-type': TYPES[extname(r.request().url())] ?? 'application/octet-stream' } }));
   await page.goto(home + path);
-  const until = (f, arg) => page.waitForFunction(f, arg, { timeout: 60_000 });
+  const until = (f, arg) => page.waitForFunction(f, arg, { timeout: PATIENCE });
   // A picture can't be taken while the board is drawn over and over on a slow driver, so it rests meanwhile.
   const picture = async n => { if (!shots) return; await page.evaluate(() => window.board?.loop.stop()); await page.screenshot({ path: join(shots, `${name}-${n}.png`), timeout: 120_000 }); await page.evaluate(() => window.board?.loop.start()); };
   const fits = async () => check(`${name}: nothing is wider than the screen`, await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), await page.evaluate(() => [document.documentElement.scrollWidth, innerWidth]));
@@ -48,6 +50,16 @@ const at = f => `(() => { const { pc, at, scene, engine } = window.board; return
 // Where on the screen a thing on the board is.
 const spot = what => at(`(() => { const s = ${what}, p = engine.pin(scene.spot(s, 0.35)), r = document.getElementById('view').getBoundingClientRect(); return [r.x + p.x, r.y + p.y]; })()`);
 const still = async page => { await page.evaluate(at('window.board.play(0)')); };
+
+// Two examples chosen one after the other, and the first comes in last: the board has the one that was chosen last.
+await visit('hurry', '', { viewport: { width: 1280, height: 800 } }, async ({ page, until }) => {
+  await ready(until); let late; const came = new Promise(r => { late = r; });
+  await page.route('**/examples/life.json', async r => { await new Promise(f => setTimeout(f, 1500)); await r.continue(); late(); });
+  await page.selectOption('#example', 'life'); await page.selectOption('#example', 'hello');
+  const text = () => page.evaluate(at('window.board.cobol.text')), hello = JSON.parse(await readFile(join(root, 'examples/hello.json'), 'utf8')).cobol;
+  await came; await page.waitForTimeout(1500);
+  check('hurry: the example chosen last is the one on the board', await text() === hello && await page.inputValue('#example') === 'hello', await page.inputValue('#example'));
+});
 
 await visit('desk', '', { viewport: { width: 1280, height: 800 } }, async ({ page, until, picture, fits }) => {
   await ready(until); check('desk: it starts', !(await page.evaluate('window.boardError')), await page.evaluate('window.boardError'));
@@ -86,7 +98,7 @@ await visit('desk', '', { viewport: { width: 1280, height: 800 } }, async ({ pag
   check('desk: an add becomes a sub', /^subq/.test(await page.textContent('#micro h2')), await page.textContent('#micro h2'));
   await page.click('#micro [data-do=patch]'); check('desk: it is in the program, which begins again', /^subq/.test(await page.evaluate(at(`pc.describe(${patched[1]}).words`))) && await page.evaluate(at('pc.steps')) === 0);
 
-  await page.selectOption('#example', 'sort'); await page.dispatchEvent('#example', 'change'); await until(() => window.board.at.playing === 1 && !window.board.at.program.patched); await still(page);
+  await page.selectOption('#example', 'sort'); await until(() => window.board.at.playing === 1 && !window.board.at.program.patched); await still(page);
   await page.evaluate(at('(window.board.go(9000), window.board.choose(scene.whatIs(scene.slotOf(at.program.records[0].addr + 9))))'));
   check('desk: a byte of data has its name', await page.textContent('#micro h2') === 'TOWER(10)', await page.textContent('#micro h2'));
   await page.click('#micro [data-do=who]'); await page.click('[data-act=one]');
