@@ -13,6 +13,8 @@
       * light, and the first light, the sun, is held back where SHADOW
       * says something is in its way. With the film after it, the film
       * is left to FINISH, so a lamp can be far brighter than white.
+      * An actor that is CLEAR lets that much of what is behind it be
+      * seen: less at a slant, as glass does, and its shine stays.
       *----------------------------------------------------------------
        DATA DIVISION.
        WORKING-STORAGE SECTION.
@@ -26,6 +28,7 @@
        LOCAL-STORAGE SECTION.
        COPY SHADING.
        COPY SHADOWWS.
+       01 HIDES                    COMP-1.
        01 PAINT-NO                 PIC S9(4) COMP-5.
        LINKAGE SECTION.
        COPY SURFACE.
@@ -40,6 +43,7 @@
           05 OUT-R                 COMP-1.
           05 OUT-G                 COMP-1.
           05 OUT-B                 COMP-1.
+          05 OUT-A                 COMP-1.
        PROCEDURE DIVISION USING SPOT FACING KIT TINT ON-SHAPE
                                 SHAPE-FACING CORNERS-OFF COLOR-OUT.
        MAIN-LINE.
@@ -84,15 +88,38 @@
                           + KIT-FLASH * FLASH-POWER
            COMPUTE GLOW-B = GLOW-B + TINT-B * KIT-GLOW * LAMP-POWER
                           + KIT-FLASH * FLASH-POWER
+           MOVE 1 TO HIDES
+           IF SF-CLEAR > 0
+               PERFORM HOW-MUCH-IT-HIDES
+           END-IF
            PERFORM FIND-THE-SHADOW
            PERFORM LIGHT-THE-SURFACE
            IF FILM-AFTER = 0
                PERFORM DEVELOP-THE-FILM
            END-IF
-           MOVE SHADE-R TO OUT-R
-           MOVE SHADE-G TO OUT-G
-           MOVE SHADE-B TO OUT-B
+           COMPUTE OUT-R = SHADE-R / HIDES
+           COMPUTE OUT-G = SHADE-G / HIDES
+           COMPUTE OUT-B = SHADE-B / HIDES
+           MOVE HIDES TO OUT-A
            GOBACK.
+
+      * Its own colour is as thin as it is clear. Its shine isn't: the
+      * colour is made up for what OUT-A will take from it. A slant
+      * hides more, by Schlick's rule, as it shines more.
+       HOW-MUCH-IT-HIDES.
+           COMPUTE HIDES = FUNCTION MAX(0, 1 - SF-CLEAR)
+           COMPUTE ALBEDO-R = ALBEDO-R * HIDES
+           COMPUTE ALBEDO-G = ALBEDO-G * HIDES
+           COMPUTE ALBEDO-B = ALBEDO-B * HIDES
+           COMPUTE TE-X = EYE-X - SPOT-X
+           COMPUTE TE-Y = EYE-Y - SPOT-Y
+           COMPUTE TE-Z = EYE-Z - SPOT-Z
+           COMPUTE MIX-T = 1 - FUNCTION ABS(SN-X * TE-X + SN-Y * TE-Y
+                         + SN-Z * TE-Z) / FUNCTION SQRT(TE-X ** 2
+                         + TE-Y ** 2 + TE-Z ** 2 + 0.000001)
+           COMPUTE MIX-T = FUNCTION MAX(0, FUNCTION MIN(1, MIX-T))
+           COMPUTE HIDES = HIDES + (1 - HIDES) * (0.04 + 0.96
+                         * MIX-T ** 5).
 
       * The sun, the first light, reaches as much as SHADOW says.
        TAKE-THIS-LIGHT.

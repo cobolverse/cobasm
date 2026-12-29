@@ -11,7 +11,9 @@
       *
       * A finger is not a needle. With SLACK, how far off the ray may
       * be for each unit it goes, a ray that meets nothing takes the
-      * actor it passed nearest to, if that is within the slack.
+      * actor it passed nearest to, if that is within the slack, and
+      * HIT-MISS says by how much it was missed: 0 is a hit. With
+      * SEE-PAST, what can be seen through isn't there.
       *----------------------------------------------------------------
        DATA DIVISION.
        LOCAL-STORAGE SECTION.
@@ -29,6 +31,11 @@
        01 MAG                      COMP-2.
        01 SIZE-OF                  COMP-2.
        01 RADIUS                   COMP-2.
+      * How far the shape is stretched, each way of its own.
+       01 STRETCH.
+          05 ST-X                  COMP-2.
+          05 ST-Y                  COMP-2.
+          05 ST-Z                  COMP-2.
        01 OFF-X                    COMP-2.
        01 OFF-Y                    COMP-2.
        01 OFF-Z                    COMP-2.
@@ -94,6 +101,7 @@
           05 POINTER-Y             COMP-2.
           05 SLACK                 COMP-2.
           05 ACTOR-TOTAL           PIC S9(9) COMP-5.
+          05 SEE-PAST              PIC S9(9) COMP-5.
        COPY SHAPES.
        COPY CAST.
        COPY GPU.
@@ -108,14 +116,17 @@
        01 HIT.
           05 HIT-ACTOR             PIC S9(9) COMP-5.
           05 HIT-DISTANCE          COMP-2.
+          05 HIT-MISS              COMP-2.
        PROCEDURE DIVISION USING POINTER-AT SHAPE-CORNERS SHAPE-RANGES
                                 ACTOR-PLACES ACTOR-TURNS ACTOR-MORES
+                                ACTOR-FORMS
                                 VIEW EYE RAY HIT.
        FIND-THE-ACTOR.
            PERFORM MAKE-THE-RAY
            MOVE 0 TO HIT-ACTOR NEAR-ACTOR NEAR-ALONG
            MOVE 1000000000000 TO HIT-DISTANCE
            MOVE SLACK TO BEST-MISS
+           MOVE 0 TO HIT-MISS
            PERFORM VARYING ACTOR-NO FROM 0 BY 1
                    UNTIL ACTOR-NO >= ACTOR-TOTAL
                PERFORM TRY-THE-ACTOR
@@ -125,6 +136,7 @@
                IF NEAR-ACTOR > 0
                    MOVE NEAR-ACTOR TO HIT-ACTOR
                    MOVE NEAR-ALONG TO HIT-DISTANCE
+                   MOVE BEST-MISS TO HIT-MISS
                END-IF
            END-IF
            GOBACK.
@@ -162,6 +174,20 @@
                EXIT PARAGRAPH
            END-IF
            COMPUTE RADIUS = RANGE-RADIUS(RANGE-NO) * SIZE-OF
+           IF CAST-FORMED = 1
+               IF SEE-PAST = 1
+                  AND FORM-CLEAR(ACTOR-ROW, ACTOR-COL) > 0
+                   EXIT PARAGRAPH
+               END-IF
+               MOVE FORM-X(ACTOR-ROW, ACTOR-COL) TO ST-X
+               MOVE FORM-Y(ACTOR-ROW, ACTOR-COL) TO ST-Y
+               MOVE FORM-Z(ACTOR-ROW, ACTOR-COL) TO ST-Z
+               IF NOT (ST-X > 0 AND ST-Y > 0 AND ST-Z > 0)
+                   EXIT PARAGRAPH
+               END-IF
+               COMPUTE RADIUS = RADIUS * FUNCTION MAX(ST-X, ST-Y,
+                                ST-Z)
+           END-IF
            COMPUTE OFF-X = PLACE-X(ACTOR-ROW, ACTOR-COL) - EYE-X
            COMPUTE OFF-Y = PLACE-Y(ACTOR-ROW, ACTOR-COL)
                          - EYE-Y
@@ -191,7 +217,8 @@
                PERFORM TRY-THE-TRIANGLE
            END-PERFORM.
 
-      * The other way round from CRAFT: moved, turned back, and sized.
+      * The other way round from CRAFT: moved, turned back, sized, and
+      * squeezed as much as the shape was stretched.
        INTO-THE-SHAPE.
            COMPUTE QX = 0 - TURN-X(ACTOR-ROW, ACTOR-COL)
            COMPUTE QY = 0 - TURN-Y(ACTOR-ROW, ACTOR-COL)
@@ -210,7 +237,15 @@
            PERFORM TURN-THE-WAY
            MOVE TX TO LW-X
            MOVE TY TO LW-Y
-           MOVE TZ TO LW-Z.
+           MOVE TZ TO LW-Z
+           IF CAST-FORMED = 1
+               COMPUTE LF-X = LF-X / ST-X
+               COMPUTE LF-Y = LF-Y / ST-Y
+               COMPUTE LF-Z = LF-Z / ST-Z
+               COMPUTE LW-X = LW-X / ST-X
+               COMPUTE LW-Y = LW-Y / ST-Y
+               COMPUTE LW-Z = LW-Z / ST-Z
+           END-IF.
 
        TURN-THE-WAY.
            COMPUTE CX = QY * WZ - QZ * WY + QW * WX

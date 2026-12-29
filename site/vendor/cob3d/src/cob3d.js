@@ -13,6 +13,8 @@ import { WIDE, meshBook, rangeBook, mapsBook, materialBook, mapName, MAPS } from
 import { FX_PROGRAMS, FX_BOOKS, PICTURE, FEELING, filmPasses, filmedBook } from './fx.js';
 export { loadGLTF, parseGLTF, decodeTextures } from './gltf.js';
 export * from './fx.js';
+export { createCrowd } from './crowd.js';
+export { createLetters, createPrint } from './print.js';
 import { createPointing } from './pointing.js';
 export { createControls } from './controls.js';
 export { createInput } from '../vendor/cobgl/src/input.js';
@@ -205,8 +207,15 @@ export function createCore(sources, { ground = true, sky = true, aspect = () => 
   }
 
   /** Every pass, in order: the sky, the ground, the model, then the page's own. With the film, they are all
-   *  drawn to PLATE, and the film comes last, unless a pass of the page's own says `after: true`. */
+   *  drawn to PLATE, and the film comes last, unless a pass of the page's own says `after: true`. What can be seen
+   *  through (`clear: true`, which a cast's and a crowd's passes say) goes after all that is solid or printed on it. */
   const list = (extra = []) => {
+    const through = extra.filter(p => p.clear);
+    if (through.length) {
+      extra = extra.filter(p => !p.clear);
+      const last = extra.findLastIndex(p => !p.after && p.blend !== 'add');
+      extra = [...extra.slice(0, last + 1), ...through, ...extra.slice(last + 1)];
+    }
     const all = [
       ...(sky ? [{ name: 'SKY', pixel: filmed ? linearSky(sources.programs.SKY) : sources.programs.SKY, file: 'SKY.cob' }] : []),
       ...(ground ? [{ name: 'GROUND', vertex: sources.programs.GROUND, pixel: sources.programs.COBBLES, vertexFile: 'GROUND.cob', file: 'COBBLES.cob', count: 6, depth: true, cull: 'back', ...(filmed ? { books: linear } : {}) }] : []),
@@ -267,15 +276,17 @@ export async function createEngine(canvas, { sources, size = null, pixelRatio, g
   const start = performance.now();
   // The canvas in CSS pixels, which is what a pointer and the overlay count in.
   const css = () => (canvas.clientWidth && canvas.clientHeight ? [canvas.clientWidth, canvas.clientHeight] : stage.size);
-  let ready = null;
+  let ready = null, waiting = [];
   return {
     ...core, stage, gl: stage.gl, sources,
     get bounds() { return core.bounds; }, get model() { return core.model; }, get counts() { return core.counts; }, get dials() { return stage.dials; },
     show(m, options) { const b = core.show(m, options); stage.hold(core.tables); for (const p of core.list()) if (p.values) stage.hold(p.values); return b; },
     /** Put every pass on the stage. A mistake in the COBOL throws, with its file and line. */
     build(extra = []) {
+      for (const p of extra) if (p.held) stage.hold(p.held);
       const r = stage.edit(core.list(extra));
       if (!r.ok) throw Object.assign(new Error(`${r.error.file}:${r.error.line}: ${r.error.message}`), r.error);
+      waiting = extra.filter(p => p.ready);
       return r;
     },
     /** Draw a frame at `seconds` on the clock. `more` is the page's own values for the frame, such as a cast's or glows'. */
@@ -286,14 +297,17 @@ export async function createEngine(canvas, { sources, size = null, pixelRatio, g
     end(more = null) {
       if (!ready) throw new Error('engine.end() needs an engine.begin() before it.');
       const values = more ? { ...ready, ...more } : ready;
-      ready = null; stage.frame(values);
+      ready = null;
+      for (const p of waiting) p.ready(values);                    // such as putting what is seen through in order for this frame's eye
+      stage.frame(values);
     },
     /** The canvas, in CSS pixels. */
     get size() { return css(); },
     /** Where a point of the world is on the canvas, in CSS pixels from its top left: { x, y, deep, ahead, inside }. */
     pin(point) { return core.pin(point, css()); },
-    /** What of `cast` is at x, y on the canvas, in CSS pixels: { id, block, at, distance, point }, or null. `slack` is how many
-     *  pixels off it may be when nothing is right there, for fingers and small things. */
+    /** What of `cast` is at x, y on the canvas, in CSS pixels: { id, block, at, distance, point }, or null. `cast` can be
+     *  a crowd, or a list of both. `slack` is how many pixels off it may be when nothing is right there, for fingers and small
+     *  things. With `through`, what can be seen through isn't there. */
     pick(cast, x, y, options) { return core.pick(cast, x, y, css(), options); },
   };
 }

@@ -19,7 +19,7 @@
   <li><b>cobasm compiles the COBOL.</b> It is one Python file. The page runs the same file with <a href="https://pyodide.org">Pyodide</a>, which it fetches the first time you change some COBOL. The examples were compiled when the site was built.</li>
   <li><b>A COBOL program assembles it.</b> <a href="https://github.com/cobolverse/cobasm/blob/main/assembler/COBAS.cbl">COBAS</a> reads the assembly, picks the encoding of each instruction, finds the shortest jumps that reach, lays out the sections and writes a Linux program. cobasm compiled it, and it can assemble itself: choose “The assembler itself” and watch it work.</li>
   <li><b>The program runs on a small x86-64 machine</b>, written in Rust and compiled to WebAssembly. It keeps a snapshot now and then and runs forward from the nearest one, so any step can be gone back to, and it can find who last wrote a byte.</li>
-  <li><b>COBOL draws it.</b> One COBOL program decides where each byte stands and another which one your pointer is on. The blocks, the letters printed on them and the board are COBOL that <a href="https://github.com/cobolverse/cobgl">cobgl</a> compiles for your graphics card, in <a href="https://github.com/cobolverse/cob3d">cob3d</a>'s scene.</li>
+  <li><b>COBOL draws it.</b> One COBOL program decides where each byte stands, one how far it stands out, and one which of them your pointer is on. The blocks, the letters printed on them and the board are COBOL that <a href="https://github.com/cobolverse/cobgl">cobgl</a> compiles for your graphics card, in <a href="https://github.com/cobolverse/cob3d">cob3d</a>'s scene.</li>
 </ol>
 
 <h3>What you are looking at</h3>
@@ -28,6 +28,7 @@
 <tr><th>In front of it</th><td>The sixteen registers, eight bytes each, the highest on the left.</td></tr>
 <tr><th>On the floor</th><td>WORKING-STORAGE, an area for each item. The higher the byte, the higher and brighter the block. Behind the items are the constants, and what is waiting to be displayed. A very big item is a sample of its bytes.</td></tr>
 <tr><th>On the right</th><td>The stack. The arrow is the stack pointer.</td></tr>
+<tr><th>One line</th><td>This button turns the code to glass, all but the bytes that one COBOL line became: the line that is running, or the one a byte you clicked belongs to.</td></tr>
 </table>
 <p>What just ran glows gold, what was just written coral, and what was just read mint.</p>
 

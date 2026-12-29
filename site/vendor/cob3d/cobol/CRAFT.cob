@@ -10,6 +10,14 @@
       * VIEW (or through the sun's, for the shadows, when FOR-SUN is
       * 1). An empty row, or another shape's, folds to nothing. A draw
       * whose SHAPE-NO is 0 draws each actor as its own shape.
+      *
+      * When the cast has forms (CAST-FORMED), the shape is stretched
+      * along its own ways first, and an actor that can be seen
+      * through is left for the draw whose SEE-THROUGH is 1. That one
+      * takes its actors from ACTOR-ORDER, the furthest first, and
+      * CALLs this twice for each corner: once for the faces that
+      * look away from the eye, then for those that look at it, so
+      * that the inside of a shape is painted before its outside.
       *----------------------------------------------------------------
        DATA DIVISION.
        LOCAL-STORAGE SECTION.
@@ -23,6 +31,18 @@
        01 ROW-NO                   PIC S9(9) COMP-5.
        01 COLUMN-NO                PIC S9(9) COMP-5.
        01 WHICH                    PIC S9(9) COMP-5.
+      * Which corner of the shape, from 0, and whether this time round
+      * it is for the faces that look at the eye.
+       01 CORNER-OF                PIC S9(9) COMP-5.
+       01 FIRST-OF-3               PIC S9(9) COMP-5.
+       01 NEAR-SIDE                PIC S9(9) COMP-5.
+       01 TOWARD-EYE               COMP-1.
+       01 MAG                      COMP-1.
+       01 FORM-IN.
+          05 FO-X                  COMP-1.
+          05 FO-Y                  COMP-1.
+          05 FO-Z                  COMP-1.
+          05 FO-CLEAR              COMP-1.
        01 CORNER-IN.
           05 IN-X                  COMP-1.
           05 IN-Y                  COMP-1.
@@ -94,6 +114,10 @@
        COPY CAST.
        COPY GPU.
        COPY SUNLIGHT.
+       01 EYE.
+          05 EYE-X                 COMP-1.
+          05 EYE-Y                 COMP-1.
+          05 EYE-Z                 COMP-1.
        01 PLACE.
           05 CLIP-X                COMP-1.
           05 CLIP-Y                COMP-1.
@@ -104,7 +128,7 @@
        PROCEDURE DIVISION USING VERTEX PLACE SPOT FACING KIT TINT
                                 ON-SHAPE SHAPE-FACING CORNERS-OFF.
        FIND-THE-ACTOR.
-           COMPUTE ACTOR-NO = FIRST-ACTOR + INSTANCE-NO
+           PERFORM WHOSE-TURN
            COMPUTE ACTOR-ROW = ACTOR-NO / 1024 + 1
            COMPUTE ACTOR-COL = FUNCTION MOD(ACTOR-NO, 1024) + 1
            MOVE ACTOR-MORE(ACTOR-ROW, ACTOR-COL) TO MORE-IN
@@ -114,6 +138,25 @@
                GOBACK
            END-IF
            COMPUTE RANGE-NO = THE-SHAPE + 1
+           MOVE VERTEX-NO TO CORNER-OF
+           MOVE 1 TO FO-X FO-Y FO-Z
+           MOVE 0 TO FO-CLEAR
+           IF CAST-FORMED = 1
+               MOVE ACTOR-FORM(ACTOR-ROW, ACTOR-COL) TO FORM-IN
+               IF SEE-THROUGH > 0.5
+                   MOVE 0 TO NEAR-SIDE
+                   IF CORNER-OF >= RANGE-COUNT(RANGE-NO)
+                       COMPUTE CORNER-OF = CORNER-OF
+                                         - RANGE-COUNT(RANGE-NO)
+                       MOVE 1 TO NEAR-SIDE
+                   END-IF
+               ELSE
+                   IF FO-CLEAR > 0
+                       PERFORM FOLD-AWAY
+                       GOBACK
+                   END-IF
+               END-IF
+           END-IF
            IF SHAPE-NO > 0.5
                IF MI-SHAPE < SHAPE-NO - 0.5
                   OR MI-SHAPE > SHAPE-NO + 0.5
@@ -121,7 +164,7 @@
                    GOBACK
                END-IF
            ELSE
-               IF VERTEX-NO >= RANGE-COUNT(RANGE-NO)
+               IF CORNER-OF >= RANGE-COUNT(RANGE-NO)
                    PERFORM FOLD-AWAY
                    GOBACK
                END-IF
@@ -131,9 +174,58 @@
            MOVE ACTOR-PAINT(ACTOR-ROW, ACTOR-COL) TO PAINT-IN
            PERFORM FIND-THE-CORNER
            PERFORM INTO-THE-WORLD
+           IF CAST-FORMED = 1
+               IF SEE-THROUGH > 0.5
+                   PERFORM WHICH-SIDE-IS-IT
+                   IF TOWARD-EYE = 0
+                       PERFORM FOLD-AWAY
+                       GOBACK
+                   END-IF
+               END-IF
+           END-IF
            PERFORM ONTO-THE-SCREEN
            PERFORM HAND-IT-ON
            GOBACK.
+
+      * The actor of this CALL: the next of this draw's run, or the
+      * next furthest from the eye.
+       WHOSE-TURN.
+           COMPUTE ACTOR-NO = FIRST-ACTOR + INSTANCE-NO
+           IF CAST-FORMED = 1
+               IF SEE-THROUGH > 0.5
+                   COMPUTE ROW-NO = INSTANCE-NO / 1024 + 1
+                   COMPUTE COLUMN-NO = FUNCTION MOD(INSTANCE-NO, 1024)
+                                     + 1
+                   COMPUTE ACTOR-NO = ORDER-NO(ROW-NO, COLUMN-NO)
+                                    + 0.5
+               END-IF
+           END-IF.
+
+      * Whether the face looks at the eye, asked of the triangle's
+      * first corner for all three, so that they agree: TOWARD-EYE is
+      * 1 if this is the time round for it, and 0 if not. A face that
+      * looks away is seen from inside, so its normal is turned.
+       WHICH-SIDE-IS-IT.
+           COMPUTE FIRST-OF-3 = CORNER-NO
+                              - FUNCTION MOD(CORNER-OF, 3)
+           COMPUTE ROW-NO = FIRST-OF-3 / 1024 + 1
+           COMPUTE COLUMN-NO = FUNCTION MOD(FIRST-OF-3, 1024) + 1
+           COMPUTE WX = CORNER-X(ROW-NO, COLUMN-NO) * FO-X
+           COMPUTE WY = CORNER-Y(ROW-NO, COLUMN-NO) * FO-Y
+           COMPUTE WZ = CORNER-Z(ROW-NO, COLUMN-NO) * FO-Z
+           PERFORM TURN-THE-WAY
+           COMPUTE MAG = (EYE-X - AT-X - TX * AT-SIZE) * FACING-X
+                       + (EYE-Y - AT-Y - TY * AT-SIZE) * FACING-Y
+                       + (EYE-Z - AT-Z - TZ * AT-SIZE) * FACING-Z
+           MOVE 0 TO TOWARD-EYE
+           IF MAG > 0
+               MOVE NEAR-SIDE TO TOWARD-EYE
+           ELSE
+               COMPUTE TOWARD-EYE = 1 - NEAR-SIDE
+               COMPUTE FACING-X = 0 - FACING-X
+               COMPUTE FACING-Y = 0 - FACING-Y
+               COMPUTE FACING-Z = 0 - FACING-Z
+           END-IF.
 
       * Every corner of an empty row at one point outside the view.
        FOLD-AWAY.
@@ -141,7 +233,7 @@
            MOVE 1 TO CLIP-W.
 
        FIND-THE-CORNER.
-           COMPUTE CORNER-NO = RANGE-FIRST(RANGE-NO) + VERTEX-NO
+           COMPUTE CORNER-NO = RANGE-FIRST(RANGE-NO) + CORNER-OF
            COMPUTE ROW-NO = CORNER-NO / 1024 + 1
            COMPUTE COLUMN-NO = FUNCTION MOD(CORNER-NO, 1024) + 1
            MOVE CORNER-COLUMN(ROW-NO, COLUMN-NO) TO CORNER-IN
@@ -152,6 +244,11 @@
            MOVE IN-X TO WX
            MOVE IN-Y TO WY
            MOVE IN-Z TO WZ
+           IF CAST-FORMED = 1
+               COMPUTE WX = WX * FO-X
+               COMPUTE WY = WY * FO-Y
+               COMPUTE WZ = WZ * FO-Z
+           END-IF
            PERFORM TURN-THE-WAY
            COMPUTE SPOT-X = AT-X + TX * AT-SIZE
            COMPUTE SPOT-Y = AT-Y + TY * AT-SIZE
@@ -159,6 +256,16 @@
            MOVE FI-X TO WX
            MOVE FI-Y TO WY
            MOVE FI-Z TO WZ
+           IF CAST-FORMED = 1
+               COMPUTE WX = WX / FO-X
+               COMPUTE WY = WY / FO-Y
+               COMPUTE WZ = WZ / FO-Z
+               COMPUTE MAG = FUNCTION SQRT(WX * WX + WY * WY
+                                         + WZ * WZ)
+               COMPUTE WX = WX / MAG
+               COMPUTE WY = WY / MAG
+               COMPUTE WZ = WZ / MAG
+           END-IF
            PERFORM TURN-THE-WAY
            MOVE TX TO FACING-X
            MOVE TY TO FACING-Y
@@ -211,6 +318,7 @@
            MOVE FI-X TO SF-X
            MOVE FI-Y TO SF-Y
            MOVE FI-Z TO SF-Z
+           MOVE FO-CLEAR TO SF-CLEAR
            COMPUTE WHICH = FUNCTION MOD(VERTEX-NO, 3)
            MOVE 0 TO OFF-A OFF-B OFF-C
            EVALUATE WHICH

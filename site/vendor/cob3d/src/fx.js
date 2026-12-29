@@ -10,14 +10,17 @@
 //   particles    a pool of sparks that fly, fall and fade, drawn as glows. createParticles().
 //   the cast     CRAFT: many of each shape in one draw, each turned, sized and painted by a
 //                row of a table, and SOLID, a material for them. createCast().
+//                With forms, they can be stretched, and seen through, in ORDER from the back.
 //   shadows      DEPTH and SHADOW: the cast drawn again from the sun, and a material held
 //                to it. createShadows(), with createCast's passes({ shadows }).
 //
 // A page that wants more writes its own pixel program, and COPYs the paragraphs: FILM for
 // a FINISH of its own, FLARES for a FLARE with more kinds, SHADOW for any material.
 
-export const FX_PROGRAMS = ['BRIGHT', 'BLUR', 'FINISH', 'GLOWS', 'FLARE', 'CRAFT', 'SOLID', 'DEPTH'];
-export const FX_BOOKS = ['FILM', 'FILMWS', 'LOOK', 'SPARKLE', 'FLARES', 'FLARESWS', 'HANDED', 'SUNLIGHT', 'SHADOW', 'SHADOWWS'];
+import { run, sync } from './tables.js';
+
+export const FX_PROGRAMS = ['BRIGHT', 'BLUR', 'FINISH', 'GLOWS', 'FLARE', 'CRAFT', 'SOLID', 'DEPTH', 'ORDER', 'INSCRIBE', 'INK'];
+export const FX_BOOKS = ['FILM', 'FILMWS', 'LOOK', 'SPARKLE', 'FLARES', 'FLARESWS', 'HANDED', 'SUNLIGHT', 'SHADOW', 'SHADOWWS', 'LETTERING', 'PRINTWS', 'INKED'];
 
 /** How big a picture is declared: the most it can be. The GPU reads only what was drawn. */
 export const PICTURE = 4096;
@@ -198,8 +201,8 @@ export function shapesBook(rows, kinds) {
   ]);
 }
 
-/** CAST: who is on the stage, `rows` of a thousand and twenty-four. */
-export function castBook(rows) {
+/** CAST: who is on the stage, `rows` of a thousand and twenty-four. `formed`: whether the actors have forms of their own. */
+export function castBook(rows, formed = false) {
   const table = (record, row, actor, fields) => [`01 ${record}.`, `   05 ${row} OCCURS ${rows} TIMES.`, `      10 ${actor} OCCURS ${ROW} TIMES.`, ...fields.map(f => `         15 ${f.padEnd(15)} COMP-1.`)];
   return card([
     '* CAST: written by cob3d. Who is on the stage this frame: for',
@@ -212,6 +215,14 @@ export function castBook(rows) {
     ...table('ACTOR-TURNS', 'TURN-ROW', 'ACTOR-TURN', ['TURN-X', 'TURN-Y', 'TURN-Z', 'TURN-W']),
     ...table('ACTOR-PAINTS', 'PAINT-ROW', 'ACTOR-PAINT', ['PAINT-R', 'PAINT-G', 'PAINT-B', 'PAINT-FLASH']),
     ...table('ACTOR-MORES', 'MORE-ROW', 'ACTOR-MORE', ['MORE-SHAPE', 'MORE-GLOW', 'MORE-AGE', 'MORE-OWN']),
+    '* With forms (CAST-FORMED), how far each is stretched along its',
+    '* shape\'s own ways, and how much can be seen through it, from 0 to',
+    '* 1. ACTOR-ORDER is for the draw of those that can be seen through',
+    '* (SEE-THROUGH): their rows, from 0, the furthest first.',
+    `78 CAST-FORMED VALUE ${formed ? 1 : 0}.`,
+    ...table('ACTOR-FORMS', 'FORM-ROW', 'ACTOR-FORM', ['FORM-X', 'FORM-Y', 'FORM-Z', 'FORM-CLEAR']),
+    '01 ACTOR-ORDER.', `   05 ORDER-ROW OCCURS ${rows} TIMES.`, `      10 ORDER-PLACE OCCURS ${ROW} TIMES.`, '         15 ORDER-NO        COMP-1.',
+    '01 SEE-THROUGH              COMP-1.',
     '01 FIRST-ACTOR              COMP-1.', '01 SHAPE-NO                 COMP-1.', '01 FOR-SUN                  COMP-1.',
   ]);
 }
@@ -226,6 +237,16 @@ export const turns = {
   },
   /** Yaw about y, then pitch about x, then roll about z, in radians. */
   of(yaw = 0, pitch = 0, roll = 0) { return turns.then(turns.then(turns.about([0, 0, 1], roll), turns.about([1, 0, 0], pitch)), turns.about([0, 1, 0], yaw)); },
+  /** So that what faced +z faces `way`, as upright as `up` lets it be: for a word on a wall, `way` is where the wall looks. */
+  facing(way, up = [0, 1, 0]) {
+    const unit = v => { const l = Math.hypot(...v) || 1; return v.map(c => c / l); }, z = unit(way);
+    let x = cross(up, z); if (Math.hypot(...x) < 1e-6) x = cross([0, 0, z[1] > 0 ? -1 : 1], z);
+    x = unit(x); const y = cross(z, x), t = x[0] + y[1] + z[2];
+    if (t > 0) { const s = Math.sqrt(t + 1) * 2; return [(y[2] - z[1]) / s, (z[0] - x[2]) / s, (x[1] - y[0]) / s, s / 4]; }
+    if (x[0] > y[1] && x[0] > z[2]) { const s = Math.sqrt(1 + x[0] - y[1] - z[2]) * 2; return [s / 4, (y[0] + x[1]) / s, (z[0] + x[2]) / s, (y[2] - z[1]) / s]; }
+    if (y[1] > z[2]) { const s = Math.sqrt(1 + y[1] - x[0] - z[2]) * 2; return [(y[0] + x[1]) / s, s / 4, (z[1] + y[2]) / s, (z[0] - x[2]) / s]; }
+    const s = Math.sqrt(1 + z[2] - x[0] - y[1]) * 2; return [(z[0] + x[2]) / s, (z[1] + y[2]) / s, s / 4, (x[1] - y[0]) / s];
+  },
   /** A way, turned: what CRAFT does to every corner. */
   apply([qx, qy, qz, qw], [x, y, z]) {
     const cx = qy * z - qz * y + qw * x, cy = qz * x - qx * z + qw * y, cz = qx * y - qy * x + qw * z;
@@ -233,13 +254,55 @@ export const turns = {
   },
 };
 
+/** DECK: what ORDER sorts, for `rows` of actors: two decks of cards, to go from one to the other. */
+const deckBook = rows => card(['* DECK: written by cob3d. Room for ORDER to sort in.',
+  '01 DECK.', '   05 SIDE-OF-DECK OCCURS 2 TIMES.', `      10 PUNCHED OCCURS ${rows * ROW} TIMES.`, '         15 CARD-KEY         PIC S9(9) COMP-5.', '         15 CARD-ROW         PIC S9(9) COMP-5.',
+  `   05 CARD-FAR OCCURS ${rows * ROW} TIMES COMP-2.`, '01 POCKETS.', '   05 POCKET OCCURS 256 TIMES PIC S9(9) COMP-5.']);
+
+/** Puts the see-through actors of a cast or a crowd in order each frame, for the draw that needs them so. */
+export function createOrder(owner) {
+  let made = null, last = '', n = 0;
+  const order = { data: null, version: 0 };
+  return {
+    order, get count() { return n; },
+    /** Sort for this frame's eye. Nothing is done when neither it nor the tables have changed. */
+    sort(sources, { 'EYE-X': x, 'EYE-Y': y, 'EYE-Z': z }) {
+      const rows = owner.rows, now = owner.values(), names = ['ACTOR-PLACES', 'ACTOR-MORES', 'ACTOR-FORMS'];
+      if (!made || made.rows !== rows || order.data.length !== rows * ROW) {
+        made = { ...run(sources.programs.ORDER, { ...sources.books, ...owner.books(), DECK: deckBook(rows) }, 'ORDER.cob'), rows, seen: {} };
+        order.data = new Float32Array(rows * ROW); last = '';
+      }
+      const versions = names.map(t => now[t].version), state = `${x} ${y} ${z} ${owner.room} ${versions}`;
+      if (!versions.includes(undefined) && state === last) return n;
+      last = state;
+      const { L, RUN } = made;
+      sync(L, made.seen, now, names, owner.room);
+      L.EYE_X = x; L.EYE_Y = y; L.EYE_Z = z; L.ACTOR_TOTAL = owner.room;
+      RUN();
+      const was = n; n = L.CLEAR_TOTAL;
+      let same = was === n;
+      for (let i = 0; i < n; i++) if (order.data[i] !== L.ORDER_NO[i]) { order.data[i] = L.ORDER_NO[i]; same = false; }
+      if (!same) order.version++;
+      return n;
+    },
+  };
+}
+
+/** The pass for what can be seen through, over everything solid: one draw of every such actor, each CALLed twice round. */
+export function clearPass(owner, sorter, sources, pass, most) {
+  return { ...pass, name: `${pass.name} CLEAR`, blend: 'over', depth: 'test', cull: 'none', clear: true, count: most * 2, instances: () => sorter.count,
+    values: { ...pass.values, 'FIRST-ACTOR': 0, 'SHAPE-NO': 0, 'FOR-SUN': 0, 'SEE-THROUGH': 1, 'ACTOR-ORDER': sorter.order },
+    ready: values => { sorter.sort(sources, values); } };
+}
+
 /** The cast: many of each shape, each a row of CAST, drawn a block at a time.
  *  `blocks` is [{ name, shape, cap, caster }]: a block draws `cap` actors of one shape (or, with shape 0, each
  *  its own shape), and casts shadows if `caster`. When a frame puts more in a block than it has room for, the
- *  ones past its room are left out, and grow() says so after the frame: lay the blocks out again and rebuild. */
-export function createCast(shapes, blocks) {
+ *  ones past its room are left out, and grow() says so after the frame: lay the blocks out again and rebuild.
+ *  With `forms`, an actor can be stretched, and be seen through. */
+export function createCast(shapes, blocks, { forms = false } = {}) {
   const tables = shapeTables(shapes), shapeBook = shapesBook(tables.rows, tables.kinds);
-  let rows = 0, list = [], places, turnsT, paints, mores, ids = [], need = new Map(), used = new Map(), byName = new Map();
+  let rows = 0, list = [], places, turnsT, paints, mores, formsT = null, clears = 0, ids = [], need = new Map(), used = new Map(), byName = new Map();
   const most = Math.max(1, ...Object.values(tables.info).map(i => i.count));
   function layout(wanted = new Map()) {
     let first = 0;
@@ -254,27 +317,32 @@ export function createCast(shapes, blocks) {
     });
     rows = Math.max(1, Math.ceil(first / ROW)); ids = [];
     places = new Float32Array(rows * ROW * 4); turnsT = new Float32Array(rows * ROW * 4); paints = new Float32Array(rows * ROW * 4); mores = new Float32Array(rows * ROW * 4);
+    if (forms) formsT = new Float32Array(rows * ROW * 4);
+    clears = 0;
     byName = new Map(list.map(b => [b.name, b]));
   }
   layout();
-  return {
+  let sorter = null;
+  const cast = {
     tables,
     get blocks() { return list; },
-    get book() { return castBook(rows); },
+    get book() { return castBook(rows, forms); },
     /** How many rows of a thousand and twenty-four there are, and how many actors there is room for. */
     get rows() { return rows; }, get room() { const b = list.at(-1); return b ? b.first + b.cap : 0; },
-    books() { return { SHAPES: shapeBook, CAST: castBook(rows) }; },
+    books() { return { SHAPES: shapeBook, CAST: castBook(rows, forms) }; },
     /** Who is in row `n` of CAST, from 0: its block, where it is, and the `id` it was put with. */
     who(n) { const b = list.find(b => n >= b.first && n < b.first + b.cap); return b && { id: ids[n], block: b.name, at: [places[n * 4], places[n * 4 + 1], places[n * 4 + 2]], size: places[n * 4 + 3] }; },
-    /** The tables that never change, for stage.hold: the shapes. */
+    /** The tables that never change: the shapes. engine.build() has the stage hold them; a page with a stage of its own does. */
     held() { return { 'SHAPE-CORNERS': tables.corners, 'SHAPE-FACES': tables.faces, 'SHAPE-RANGES': tables.ranges }; },
     /** Empty every row: at the start of a frame. */
-    clear() { mores.fill(0); ids.length = 0; used.clear(); need.clear(); },
+    clear() { mores.fill(0); clears = 0; ids.length = 0; used.clear(); need.clear(); },
     /** Put an actor in `block` (its name), at `at`. `shape` is for a block of shape 0, and `id` is
-     *  what engine.pick() says it is: a name, a number or an object of the page's. Returns false if the block is full. */
-    put(block, at, { turn = [0, 0, 0, 1], size = 1, tint = [1, 1, 1], flash = 0, glow = 0, age = 0, own = 0, shape, id } = {}) {
+     *  what engine.pick() says it is: a name, a number or an object of the page's. In a cast with `forms`, `stretch` is how
+     *  far each way of the shape is pulled out, and `clear` how much can be seen through it. Returns false if the block is full. */
+    put(block, at, { turn = [0, 0, 0, 1], size = 1, tint = [1, 1, 1], flash = 0, glow = 0, age = 0, own = 0, shape, id, stretch, clear } = {}) {
       const b = byName.get(block);
       if (!b) throw new Error(`There is no block called ${block}.`);
+      if (!forms && (stretch || clear)) throw new Error('This cast can\'t be stretched or seen through. Make it with createCast(shapes, blocks, { forms: true }).');
       need.set(block, (need.get(block) ?? 0) + 1);
       const n = used.get(block) ?? 0;
       if (n >= b.cap) return false;
@@ -285,6 +353,7 @@ export function createCast(shapes, blocks) {
       paints[i] = tint[0]; paints[i + 1] = tint[1]; paints[i + 2] = tint[2]; paints[i + 3] = flash;
       if (id !== undefined) ids[b.first + n] = id;
       mores[i] = shape ?? b.shape; mores[i + 1] = glow; mores[i + 2] = age; mores[i + 3] = own;
+      if (forms) { formsT[i] = stretch?.[0] ?? 1; formsT[i + 1] = stretch?.[1] ?? 1; formsT[i + 2] = stretch?.[2] ?? 1; formsT[i + 3] = clear ?? 0; if (clear > 0) clears++; }
       return true;
     },
     /** After a frame: true if a block was too small, and it has been laid out again. Rebuild the passes then. */
@@ -293,18 +362,28 @@ export function createCast(shapes, blocks) {
       layout(need);
       return true;
     },
-    values() { return { 'ACTOR-PLACES': places, 'ACTOR-TURNS': turnsT, 'ACTOR-PAINTS': paints, 'ACTOR-MORES': mores }; },
+    values() { return { 'ACTOR-PLACES': places, 'ACTOR-TURNS': turnsT, 'ACTOR-PAINTS': paints, 'ACTOR-MORES': mores, ...(forms ? { 'ACTOR-FORMS': formsT } : {}) }; },
     /** A pass for each block, in its material (SOLID unless `pixel`), and, with `shadows` from createShadows,
-     *  a pass for each block that casts a shadow, into the sun's picture, before them. */
+     *  a pass for each block that casts a shadow, into the sun's picture, before them. With `forms`, one more, after them,
+     *  for every actor that can be seen through. */
     passes(sources, { pixel = sources.programs.SOLID, file = 'SOLID.cob', shadows = null, books = {} } = {}) {
-      const own = { SHAPES: shapeBook, CAST: castBook(rows), ...(shadows ? shadows.books() : noShadows()), ...books }, out = [];
+      const held = cast.held(), own = { SHAPES: shapeBook, CAST: castBook(rows, forms), ...(shadows ? shadows.books() : noShadows()), ...books }, out = [];
       if (shadows) for (const b of list) if (b.caster) out.push({ name: `SUN ${b.name}`, vertex: sources.programs.CRAFT, vertexFile: 'CRAFT.cob', pixel: sources.programs.DEPTH, file: 'DEPTH.cob', books: own,
         to: 'SUN', scale: shadows.scale, depth: true, cull: 'none', count: b.count, instances: b.cap, values: { 'FIRST-ACTOR': b.first, 'SHAPE-NO': b.shape, 'FOR-SUN': 1 } });
       for (const b of list) out.push({ name: b.name, vertex: sources.programs.CRAFT, vertexFile: 'CRAFT.cob', pixel, file, books: own, depth: true, cull: 'back',
         count: b.count, instances: b.cap, values: { 'FIRST-ACTOR': b.first, 'SHAPE-NO': b.shape, 'FOR-SUN': 0 } });
+      if (forms) {
+        for (const p of out) p.values['SEE-THROUGH'] = 0;
+        sorter ??= createOrder(cast);
+        const last = clearPass(cast, sorter, sources, { name: 'CAST', vertex: sources.programs.CRAFT, vertexFile: 'CRAFT.cob', pixel, file, books: own, values: {} }, most);
+        out.push({ ...last, instances: () => (clears ? sorter.count : 0), ready: v => { if (clears) last.ready(v); } });
+      }
+      // Its shapes go with its passes, so that a page with two casts, or a crowd as well, doesn't mix them up.
+      for (const p of out) { p.held = held; Object.assign(p.values, held); }
       return out;
     },
   };
+  return cast;
 }
 
 /* ------------------------------------------------------------------ shadows */

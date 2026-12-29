@@ -9,7 +9,7 @@ import { createMicroscope, explain } from './micro.js';
 const el = id => document.getElementById(id), q = new URLSearchParams(location.search), dec = new TextDecoder();
 const get = async (name, as = 'text') => { const r = await fetch(new URL('../' + name, import.meta.url)); if (!r.ok) throw new Error(`${name}: ${r.status}`); return r[as](); };
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches, BUDGET = 8;
-const COBOL = ['LAYOUT', 'AIM', 'BYTES', 'BYTE', 'BOARD'], BOOKS = ['BYTETAB', 'BLOCK'];
+const COBOL = ['LAYOUT', 'SETTLE', 'RISE', 'BYTE', 'BOARD'], BOOKS = ['PLACES'];
 // What each view looks at, from how far at least, and how much of the board has to fit across.
 const VIEWS = { all: { lookAt: [2, 6.4, -5], distance: 49, wide: 47, pitch: 20, yaw: 0 }, code: { lookAt: [0, 14, -22], distance: 34, wide: 36, pitch: 4, yaw: 0 }, registers: { lookAt: [0, 4.6, -10], distance: 24, wide: 40, pitch: 8, yaw: 0 }, data: { lookAt: [0, 0, 1], distance: 27, wide: 40, pitch: 42, yaw: 0 }, stack: { lookAt: [27, 7, -6], distance: 22, wide: 9, pitch: 8, yaw: -35 } };
 const say = (text, bad = false) => { el('said').textContent = text; el('said').classList.toggle('bad', bad); };
@@ -30,14 +30,14 @@ async function start() {
   const [sources, programs, books, wasm, cobas, list] = await Promise.all([loadSources(), cob(COBOL, 'cob'), cob(BOOKS, 'cpy'), get('machine.wasm', 'arrayBuffer'), get('cobas', 'arrayBuffer'), get('examples/list.json', 'json'),
     document.fonts.load('700 40px "Martian Mono"', 'A'), document.fonts.load('500 16px "Martian Mono"', 'A')]);
   const canvas = el('view'), engine = await createEngine(canvas, { sources, ground: false, sky: false, film: true });
-  const mono = w => createFont({ family: '"Martian Mono", monospace', weight: w }), blocks = createFont({ family: '"Martian Mono", monospace', weight: 700, em: 30, letters: String.fromCharCode(...Array(94).keys().map(i => i + 33)) });
+  const mono = w => createFont({ family: '"Martian Mono", monospace', weight: w }), blocks = createFont({ family: '"Martian Mono", monospace', weight: 700, em: 40, letters: String.fromCharCode(...Array(94).keys().map(i => i + 33)) });
   const scene = createScene(engine, sources, { programs, books }, blocks);
   const ink = createOverlay({ room: 2048, fonts: { BODY: mono(500), BOLD: mono(700) } });
-  scene.after = [ink.pass()]; engine.stage.hold(ink.held());
+  engine.stage.hold(ink.held()); scene.after = [ink.pass()];
   const input = createInput(canvas), controls = createControls(engine, { near: 4, far: 120 }), L = engine.L;
   const tools = createTools({ wasm: new Uint8Array(wasm), cobas: new Uint8Array(cobas) }), pc = await createMachine(new Uint8Array(wasm));
 
-  const at = { program: null, playing: 0, speed: 1500, owed: 0, hot: -1, chosen: null, stops: new Set(), given: '', closed: false, example: null, building: 0, tab: 'cobol', shown: '', follow: true, asmFrom: '', view: 'all', stepped: null, still: false };
+  const at = { program: null, playing: 0, speed: 1500, owed: 0, hot: -1, chosen: null, stops: new Set(), given: '', closed: false, example: null, building: 0, tab: 'cobol', shown: '', follow: true, asmFrom: '', view: 'all', stepped: null, still: false, glass: false };
   const cobol = createEditor(el('cobol'), { kind: 'cobol', label: 'The COBOL', onChange: dirty, onStop: n => toggle('cobol', n) });
   const asm = createEditor(el('asm'), { kind: 'asm', label: 'The assembly', onChange: dirty, onStop: n => toggle('asm', n) });
   const micro = createMicroscope(el('micro'), {
@@ -196,7 +196,7 @@ async function start() {
   function look(name, now = false) {
     at.view = name; const [w, h] = engine.size, v = VIEWS[name], across = w / h * 0.728;             // of a view of 40 degrees, one unit away
     controls.become('orbit', { lookAt: h < 420 && name === 'all' ? [0, 5.6, -5] : v.lookAt, distance: Math.min(110, Math.max(v.distance, v.wide / across)) }); engine.camera({ yaw: v.yaw, pitch: v.pitch, now });
-    for (const b of el('views').querySelectorAll('button')) b.setAttribute('aria-pressed', b.dataset.view === name);
+    for (const b of el('views').querySelectorAll('[data-view]')) b.setAttribute('aria-pressed', b.dataset.view === name);
   }
 
   /** The words beside the board: written only when they change. */
@@ -270,6 +270,8 @@ async function start() {
     onward(step);
     if (at.playing || at.rush) { if (scene.follow(Number(pc.registers()[16]))) at.hot = -1; } scene.followStack();
     const fast = at.speed > 24 && (at.playing || at.rush);
+    const seen = at.chosen?.kind === 'code' ? at.chosen.at : fast ? null : Number(pc.registers()[16]);
+    if (!at.glass) scene.see(0); else if (seen !== null) scene.see(at.program.cobol(seen) || scene.glass);
     scene.look(step, { fade: fast ? 5 : 2.2, most: fast && at.speed > 1e5 || at.rush ? 0.45 : 1, now: pc.state !== 'ended' });
     controls.step(now, step);
     engine.begin(seconds);
@@ -285,6 +287,7 @@ async function start() {
   el('example').addEventListener('change', e => { history.replaceState(null, '', location.pathname); open(e.target.value).catch(wrong); });
   el('build').addEventListener('click', () => { at.example = null; build(at.write === 'asm' ? { asm: asm.text } : { cobol: cobol.text }, { keepCobol: at.write === 'asm' }).catch(wrong); });
   for (const t of ['cobol', 'asm', 'out']) el('tab-' + t).addEventListener('click', () => { show(t); at.shown = null; });
+  el('glass').addEventListener('click', () => { at.glass = !at.glass; el('glass').setAttribute('aria-pressed', at.glass); say(at.glass ? 'The code is glass, but for what this COBOL line became.' : 'All the code can be seen.'); });
   for (const b of document.querySelectorAll('[data-act]')) b.addEventListener('click', () => { if (at.program) act[b.dataset.act](); });
   el('views').addEventListener('click', e => { const v = e.target.closest('button')?.dataset.view; if (v) look(v); });
   el('speed').addEventListener('input', e => { at.speed = PACE(+e.target.value); paceSaid(); });

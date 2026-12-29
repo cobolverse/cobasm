@@ -62,16 +62,7 @@
              10 D-WIDE             COMP-2.
              10 D-DEEP             COMP-2.
              10 D-ASKED            PIC S9(9) COMP-5.
-       01 PLACES.
-          05 PLACE OCCURS 28672 TIMES.
-             10 P-X                COMP-2.
-             10 P-Y                COMP-2.
-             10 P-Z                COMP-2.
-             10 P-SIZE             COMP-2.
-             10 P-SIN              COMP-2.
-             10 P-COS              COMP-2.
-             10 P-LIES             COMP-2.
-             10 P-SPARE            COMP-2.
+       COPY PLACES.
        PROCEDURE DIVISION USING JOB INS-TABLE DISTRICTS PLACES.
        MAIN-LINE.
            MOVE 0 TO N

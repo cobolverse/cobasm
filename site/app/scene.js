@@ -1,36 +1,35 @@
-// What cob3d draws: every byte of a program as a block. LAYOUT says where each stands and AIM which one the pointer is on
-// (COBOL, on the CPU); BYTES, BYTE and BOARD draw them (COBOL, on the GPU). Here the facts are carried from one to the other.
+// What cob3d draws: every byte of a program as a block, a row of a crowd. LAYOUT says where each stands, SETTLE puts it
+// there and RISE says how far it stands out (COBOL, on the CPU); BYTE and BOARD draw them (COBOL, on the GPU). Here the facts
+// are carried from one to the other.
 import { compile } from '../vendor/cob3d/vendor/cobgl/src/cobgl.js';
-import { createGlows, GLOW } from '../vendor/cob3d/src/fx.js';
+import { createGlows, GLOW, turns } from '../vendor/cob3d/src/fx.js';
+import { createCrowd } from '../vendor/cob3d/src/crowd.js';
+import { createLetters, createPrint } from '../vendor/cob3d/src/print.js';
 import { REGISTERS } from './machine.js';
 
 export const ROOM = 28 * 1024, CODE_ROOM = 24576, DATA_ROOM = 3200, STACK_WORDS = 20, REGS = 128;
 const DISTRICTS = 120;
-const LETTER_W = 32, LETTER_H = 40;
 const run = (source, books, file) => new Function(compile(source, { target: 'js', books, file }).code)();
 export const HOT = { code: [1, 0.62, 0.2], write: [1, 0.3, 0.18], read: [0.25, 1, 0.72] };
 
-/** The letters of BYTE: 128 on a sheet, 16 to a row, each dot how near it is to the edge of the ink. `font` is createFont()'s. */
-export function letterSheet(font) {
-  const W = 16 * LETTER_W, H = 8 * LETTER_H, out = new Float32Array(W * H), up = Math.round((LETTER_H - font.em) / 2 + font.em * 0.82);
-  for (let c = 33; c < 127; c++) {
-    const g = font.glyphs.get(String.fromCharCode(c)); if (!g) continue;
-    const ox = (c % 16) * LETTER_W, oy = Math.floor(c / 16) * LETTER_H, left = Math.round((LETTER_W - g.advance) / 2 + g.left), top = up - g.top;
-    for (let y = 0; y < g.h; y++) for (let x = 0; x < g.w; x++) {
-      const tx = left + x, ty = top + y;
-      if (tx >= 0 && tx < LETTER_W && ty >= 0 && ty < LETTER_H) out[(oy + ty) * W + ox + tx] = g.near[y * g.w + x];
-    }
-  }
-  return out;
-}
+/** A block: its front is paint 1 and looks along z, its four sides are paint 2, and its back is never seen. RISE stretches
+ *  it along z. */
+const H = 0.46, quad = (a, b, c, d, paint) => [[a, b, c, paint, 1], [a, c, d, paint, 1]];
+export const BLOCK = [
+  ...quad([-H, -H, 1], [H, -H, 1], [H, H, 1], [-H, H, 1], 1),
+  ...quad([H, -H, 1], [H, -H, 0], [H, H, 0], [H, H, 1], 2), ...quad([-H, -H, 0], [-H, -H, 1], [-H, H, 1], [-H, H, 0], 2),
+  ...quad([-H, H, 1], [H, H, 1], [H, H, 0], [-H, H, 0], 2), ...quad([-H, -H, 0], [H, -H, 0], [H, -H, 1], [-H, -H, 1], 2),
+];
 
 export function createScene(engine, sources, cobol, font) {
   const books = { ...sources.books, ...cobol.books };
-  const layout = run(cobol.programs.LAYOUT, books, 'LAYOUT.cob'), aim = run(cobol.programs.AIM, books, 'AIM.cob');
-  const places = new Float32Array(ROOM * 4), turns = new Float32Array(ROOM * 4), facts = new Float32Array(ROOM * 4);
-  const glows = createGlows({ room: 512 }), letters = letterSheet(font);
+  const layout = run(cobol.programs.LAYOUT, books, 'LAYOUT.cob'), stands = layout.L;
+  const blocks = createCrowd({ 1: BLOCK }, { name: 'BLOCKS', room: ROOM, shape: 1, forms: true }), facts = blocks.paints;
+  const settle = blocks.program(cobol.programs.SETTLE, { file: 'SETTLE.cob', books: cobol.books });
+  const rise = blocks.program(cobol.programs.RISE, { file: 'RISE.cob', books: cobol.books, writes: ['forms'] });
+  const letters = createLetters(font), print = createPrint(letters, { room: 256 }), glows = createGlows({ room: 512 });
   const codeRan = new Float32Array(CODE_ROOM);
-  let program = null, pc = null, slots = null, total = 0, arrived = 0, pulses = [], ran = null, regs = new BigUint64Array(17), busy = 0, marks = new Map(), built = 0;
+  let program = null, pc = null, slots = null, total = 0, arrived = 0, pulses = [], ran = null, regs = new BigUint64Array(17), busy = 0, marks = new Map(), glass = -1, shown = '';
 
   /** The parts of data that are drawn: each record of WORKING-STORAGE, then the constants and what is waiting to be printed. */
   function districts() {
@@ -71,44 +70,42 @@ export function createScene(engine, sources, cobol, font) {
     D.forEach((d, i) => { L.D_CELLS[i] = d.cells; L.D_ASKED[i] = d.wide; });
     RUN();
     total = L.TOTAL;
-    places.fill(0); turns.fill(0); facts.fill(0); codeRan.fill(0);
-    for (let i = 0; i < total; i++) {
-      places[i * 4] = L.P_X[i]; places[i * 4 + 1] = L.P_Y[i]; places[i * 4 + 2] = L.P_Z[i]; places[i * 4 + 3] = L.P_SIZE[i];
-      turns[i * 4] = L.P_SIN[i]; turns[i * 4 + 1] = L.P_COS[i]; turns[i * 4 + 2] = L.P_LIES[i];
-    }
-    for (let i = 0; i < REGS; i++) turns[i * 4 + 3] = 8;
-    for (let i = 0; i < STACK_WORDS * 8; i++) turns[(REGS + i) * 4 + 3] = 9;
+    // What is a row's own: its size, for the letters on it, and the kind of byte it is, for its ink.
+    const inks = blocks.mores, ink = (n, kind) => { inks[n * 4 + 3] = kind; };
+    facts.fill(0); codeRan.fill(0); blocks.count = total; shown = '';
+    for (let i = 0; i < total; i++) { inks[i * 4 + 1] = L.P_SIZE[i]; blocks.forms[i * 4 + 3] = 0; }
+    for (let i = 0; i < REGS; i++) ink(i, 8);
+    for (let i = 0; i < STACK_WORDS * 8; i++) ink(REGS + i, 9);
     D.forEach((d, i) => {
       Object.assign(d, { first: L.D_FIRST[i], x: L.D_X[i], z: L.D_Z[i], w: L.D_WIDE[i], h: L.D_DEEP[i] });
-      for (let c = 0; c < d.cells; c++) turns[(d.first + c) * 4 + 3] = inkOf(d, d.at + c * d.every);
+      for (let c = 0; c < d.cells; c++) ink(d.first + c, inkOf(d, d.at + c * d.every));
     });
     // The parts of each instruction in their own inks: prefixes, REX, opcode, ModRM, SIB, displacement, immediate.
     const PART = [1, 1, 2, 3, 4, 5, 6]; let n = L.CODE_FIRST;
     for (let i = wall; i < last; i++) {
       const p = pc.describe(code[i].at).parts; let k = 0;
-      p.forEach((many, part) => { for (let j = 0; j < many && k < code[i].long; j++, k++) turns[(n + k) * 4 + 3] = PART[part]; });
+      p.forEach((many, part) => { for (let j = 0; j < many && k < code[i].long; j++, k++) ink(n + k, PART[part]); });
       code[i].slot = n; n += code[i].long;
     }
     slots = { D, code: L.CODE_FIRST, wall, last, codeAt: code[wall]?.at ?? 0, codeLong: bytes, codeSize: L.CODE_SIZE, dataSize: L.DATA_SIZE, top: L.WALL_TOP };
-    for (const k of Object.keys(aim.L)) if (/^P_/.test(k)) aim.L[k].set(L[k].subarray(0, total));
-    engine.stage.hold({ 'BYTE-PLACES': places, 'BYTE-TURNS': turns });
-    held();
+    for (const p of [settle, rise]) for (const k of Object.keys(p.L)) if (/^P_/.test(k)) p.L[k].set(L[k].subarray(0, total));
+    blocks.touch('mores', 'forms');
     if (arrive) arrived = 0;
+    settle({ ARRIVED: arrived });
     pulses = [];
-    // The GPU is asked for no more blocks than there are.
-    const want = Math.ceil(total / 1024) * 1024;
-    if (want !== built) { built = want; build(); }
+    label();
   }
-  // stage.hold keeps a table by its array, so new contents need new arrays.
-  function held() { engine.stage.hold({ 'BYTE-PLACES': places.slice(), 'BYTE-TURNS': turns.slice(), LETTERS: letters }); }
+  /** What the parts of the machine are, printed on the board and over the wall. */
+  function label() {
+    const flat = turns.facing([0, 1, 0]), ink = [0.75, 0.42, 0.13], back = Math.min(...slots.D.map(d => d.z)), at = spot(REGS + (STACK_WORDS - 1) * 8 + 3);
+    print.clear();
+    print.write('REGISTERS', [0, 8.7, -10], { size: 0.8, ink, glow: 0.3, align: 'middle' });
+    if (Number.isFinite(back)) print.write('WORKING-STORAGE', [0, -0.03, back - 2.6], { size: 1.3, ink, glow: 0.3, align: 'middle', turn: flat });
+    print.write('STACK', [at[0], -0.03, at[2] + 1.6], { size: 0.9, ink, glow: 0.3, align: 'middle', turn: flat });
+    print.write('MACHINE CODE', [0, slots.top + 0.9, -30], { size: 1.5, ink, glow: 0.3, align: 'middle' });
+  }
   let after = [];
-  function build() {
-    engine.build([
-      { name: 'BOARD', pixel: cobol.programs.BOARD, file: 'BOARD.cob' },
-      { name: 'BYTES', vertex: cobol.programs.BYTES, vertexFile: 'BYTES.cob', pixel: cobol.programs.BYTE, file: 'BYTE.cob', books: cobol.books, count: 18, instances: built || 1024, depth: true, cull: 'none' },
-      glows.pass(sources), ...after,
-    ]);
-  }
+  function build() { engine.build([{ name: 'BOARD', pixel: cobol.programs.BOARD, file: 'BOARD.cob' }, ...blocks.passes(sources, { pixel: cobol.programs.BYTE, file: 'BYTE.cob', books: letters.books(), values: letters.held() }), ...print.passes(sources), glows.pass(sources), ...after]); }
 
   /** The slot of an address, or -1. */
   function slotOf(at) {
@@ -128,7 +125,7 @@ export function createScene(engine, sources, cobol, font) {
     const ins = program.code[a - 1];
     return { kind: 'code', at: ins.at + slot - ins.slot, ins, slot };
   }
-  const spot = (slot, out = 0) => { const i = slot * 4, s = places[i + 3] * out; return turns[i + 2] > 0.5 ? [places[i], places[i + 1] + s, places[i + 2]] : [places[i] + turns[i] * s, places[i + 1], places[i + 2] + turns[i + 1] * s]; };
+  const spot = (slot, out = 0) => { const s = stands.P_SIZE[slot] * out; return stands.P_LIES[slot] > 0.5 ? [stands.P_X[slot], stands.P_Y[slot] + s, stands.P_Z[slot]] : [stands.P_X[slot] + stands.P_SIN[slot] * s, stands.P_Y[slot], stands.P_Z[slot] + stands.P_COS[slot] * s]; };
   const regSpot = r => { const a = spot(r * 8 + 3, 0.8), b = spot(r * 8 + 4, 0.8); return a.map((v, i) => (v + b[i]) / 2); };
 
   /** Read the machine: the bytes as they are, and what has happened to them since the last frame. `now` lights the next instruction. */
@@ -175,6 +172,9 @@ export function createScene(engine, sources, cobol, font) {
     pc.cool();
     for (let i = 0; i < total; i++) facts[i * 4 + 3] = 0;
     for (const [slot, m] of marks) if (slot < total) facts[slot * 4 + 3] = m;
+    blocks.touch('paints');
+    if (arrived < 2) settle({ ARRIVED: arrived });
+    rise({ 'CODE-FIRST': slots.code, GLASS: glass > 0 ? 1 : 0, 'SECONDS-STEP': dt });
     busy += (Math.min(1, hot / 4000) - busy) * Math.min(1, dt * 5);
   }
 
@@ -208,7 +208,7 @@ export function createScene(engine, sources, cobol, font) {
   return {
     get total() { return total; }, get slots() { return slots; }, get program() { return program; }, slotOf, whatIs, spot, regSpot, sparks, look, build, letters,
     get arrived() { return arrived; }, set arrived(v) { arrived = v; },
-    set after(list) { after = list; },
+    set after(list) { after = list; build(); },
     /** Show a program on its machine, from its beginning. */
     show(prog, machine, options) {
       program = prog; pc = machine;
@@ -227,24 +227,19 @@ export function createScene(engine, sources, cobol, font) {
     followStack() { const sp = Number(pc.registers()[4]), low = slots.stackTop - STACK_WORDS * 8; if (sp < low + 16 || sp > slots.stackTop) slots.stackTop = sp + 8 * 8; },
     /** Slots to outline: [[slot, 1 or 2], ...]. */
     mark(list) { marks = new Map(list); },
-    /** The slot under a place on the canvas, or -1. */
-    pick(x, y) {
-      const L = aim.L, E = engine.L, [w, h] = engine.size;
-      if (!total) return -1;
-      L.POINT_X = x / w * 2 - 1; L.POINT_Y = 1 - y / h * 2; L.HOW_MANY = total;
-      L.EYE_X = E.EYE_X; L.EYE_Y = E.EYE_Y; L.EYE_Z = E.EYE_Z;
-      // The camera's three ways are the rows of the matrix that begin() made for this frame.
-      for (const [name, row] of [['SIDE', E.VIEW_X], ['OVER', E.VIEW_Y], ['AHEAD', E.VIEW_W]]) {
-        const long = Math.hypot(row[0], row[1], row[2]); ['X', 'Y', 'Z'].forEach((a, i) => { L[`${name}_${a}`] = row[i] / long; });
-      }
-      L.VIEW_SPREAD = 2 * Math.tan(E.CAMERA_FOV * Math.PI / 360); L.VIEW_ASPECT = w / h;
-      aim.RUN();
-      return L.HIT_NO - 1;
+    /** Let only what COBOL line `line` became be seen, and the rest of the code be glass; or, with 0, all of it. */
+    see(line) {
+      const key = `${line} ${slots.wall}`; if (key === shown) return;
+      shown = key; glass = line; const S = rise.L.SHOWN; S.fill(0);
+      if (line) for (let i = slots.wall; i < slots.last; i++) { const c = program.code[i]; if (program.cobol(c.at) === line) S.fill(1, c.slot, c.slot + c.long); }
     },
+    get glass() { return glass > 0 ? glass : 0; }, blocks, print,
+    /** The slot under a place on the canvas, or -1. What is glass isn't there. */
+    pick(x, y) { return total ? engine.pick(blocks, x, y, { slack: 3, through: true })?.row ?? -1 : -1; },
     /** This frame's values for the GPU. */
     frame(dt) {
       arrived += dt; drawSparks(dt);
-      return { 'BYTE-FACTS': facts, ARRIVED: arrived, 'BYTE-TOTAL': Math.max(1, total), BUSY: busy, ...glows.values() };
+      return { BUSY: busy, ...glows.values() };
     },
   };
 }
