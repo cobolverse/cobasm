@@ -8643,6 +8643,9 @@ class Gen(Numbers, Text, Files, Programs):
         self.image = image
         self.out = []
         self.ro = []  # read-only data lines
+        self.debug = self.opts.get("debug")  # the source's name, with -g
+        self.source_files = [self.debug]
+        self.nested = 0
         self.lits = {}  # bytes -> label
         self.nlabel = 0
         self.helpers = set()
@@ -9010,9 +9013,25 @@ class Gen(Numbers, Text, Files, Programs):
 
     # --- statements
     def gen_stmts(self, stmts):
+        around = self.line
+        self.nested += 1
         for st in stmts:
             self.line = st.get("line", self.line)
+            if self.debug:
+                self.loc(self.line)
             getattr(self, "g_" + st["op"])(st)
+        self.nested -= 1
+        if self.debug and self.nested:
+            self.loc(around)  # the end of an IF or a PERFORM belongs to its first line
+
+    def loc(self, line):
+        """With -g: the code from here on comes from this line of the source"""
+        if line is None:
+            return
+        name = getattr(line, "file", None) or self.debug
+        if name not in self.source_files:
+            self.source_files.append(name)
+        self.e(".loc %d %d" % (self.source_files.index(name) + 1, line))
 
     def g_nop(self, st):
         pass
@@ -10354,6 +10373,8 @@ class Gen(Numbers, Text, Files, Programs):
             self.e("movq %rsp, ARGS(%rip)")
         for n, p in enumerate(self.programs):
             self.program(p, n)
+        if self.debug:
+            self.e(".loc 1 0")  # cobasm's own routines have no line
         self.emit_helpers()
         if self.file_blocks:
             self.out += FILE_HELPERS.split("\n")
@@ -10370,6 +10391,9 @@ class Gen(Numbers, Text, Files, Programs):
                  "DBUF:\t.skip 4096", "DLEN:\t.skip 8",
                  *self.room(),
                  "", '.section .note.GNU-stack,"",@progbits', ""]
+        if self.debug:
+            self.out[1:1] = ['\t.file %d "%s"' % (k + 1, f.replace("\\", "\\\\").replace('"', '\\"'))
+                             for k, f in enumerate(self.source_files)]
         return "\n".join(self.out + tail)
 
     def program(self, p, n):
@@ -10912,6 +10936,8 @@ def main(argv=None):
     ap.add_argument("more", nargs="*", help="sources of the programs it CALLs")
     ap.add_argument("-o", dest="output")
     ap.add_argument("-S", action="store_true", help="write the assembly and stop")
+    ap.add_argument("-g", action="store_true",
+                    help="line numbers for gdb and perf, and .loc lines in the assembly")
     ap.add_argument("--free", action="store_true", help="free-format source")
     ap.add_argument("-I", action="append", default=[], metavar="DIR",
                     help="look for copybooks here too")
@@ -10932,7 +10958,8 @@ def main(argv=None):
         name, _, value = d.partition("=")
         define[name] = int(value) if re.fullmatch(r"-?\d+", value) else value or 1
     try:
-        asm = compile_source(text, a.free, {"epoll_spin": a.epoll_spin, "define": define},
+        asm = compile_source(text, a.free, {"epoll_spin": a.epoll_spin, "define": define,
+                                              "debug": a.source if a.g else None},
                              [os.path.dirname(a.source)] + a.I, more)
     except CobolError as ex:
         where = ":%d" % ex.line if ex.line else ""

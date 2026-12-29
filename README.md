@@ -8,6 +8,7 @@ python3 cobasm.py prog.cbl -o prog              # compile, assemble, link
 python3 cobasm.py main.cbl sub.cbl -o prog      # with the programs it CALLs
 python3 cobasm.py prog.cbl -S -o prog.s         # stop at the assembly
 python3 cobasm.py -I copybooks -D DEBUG=1 prog.cbl
+python3 cobasm.py -g prog.cbl -o prog           # then: gdb prog, and step through the COBOL
 ```
 
 One file, Python 3 standard library only.
@@ -58,6 +59,10 @@ empty (`scratch`) image. Private while the hackathon runs.
   quotients inside a larger `COMPUTE` are kept as fractions until the end.
 - **Paragraphs are subroutines.** `PERFORM P` is `call P`, `EXIT PARAGRAPH` jumps to its
   `ret`, and falling from one paragraph into the next is a chain of calls.
+
+- **`-g` writes line numbers**, of copybooks too, so gdb can stop at, step through and list the
+  COBOL, a backtrace names the paragraphs, and `perf annotate` shows which statement is slow. The
+  code is the same with and without it.
 
 ## The COBOL it takes
 
