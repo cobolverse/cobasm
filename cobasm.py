@@ -1931,6 +1931,11 @@ def classify(it):
     info = pic_info(it.pic, it.line)
     if it.usage is not None and info[0] != "num":
         raise CobolError("%s needs a numeric PICTURE" % it.usage, it.line)
+    if info[0] == "num" and it.blank_zero:
+        _, d, signed, scale = info
+        if signed or it.usage is not None:
+            raise CobolError("BLANK WHEN ZERO needs an edited or an unsigned DISPLAY item", it.line)
+        info = ("edited", d, d - scale, scale, "9" * (d - scale) + "V" * (scale > 0) + "9" * scale)
     if info[0] == "num":
         _, d, it.signed, it.scale = info
         it.pdigits = d
@@ -3013,7 +3018,8 @@ class Numbers:
             return
         up, down = self.BIAS[mode](d)
         wide = n.wide or n.hi + up >= 1 << 63 or n.lo + down < -(1 << 63) or d >= 1 << 63
-        exact_check = f.inexact and (f.inexact[1] or len(f.inexact[0]) > 1) and d > 1
+        exact_check = f.inexact and (f.inexact[1] or len(f.inexact[0]) > 1) and \
+            any(self.on_edges(mode, d))
         lo = self.cut(n.lo + (down if n.lo < 0 else up), d)
         hi = self.cut(n.hi + (up if n.hi > 0 else down), d)
         if n.lo > 0 or n.hi < 0:
@@ -3034,14 +3040,25 @@ class Numbers:
         up, down = self.BIAS[mode](d)
         m = n + (up if n > 0 else down if n < 0 else 0)
         q = self.cut(m, d)
-        if mode == "NEAREST-EVEN" and d % 2 == 0 and abs(n) % d == d // 2 and q % 2:
-            q -= 1 if n > 0 else -1
-        if inexact and m % d == 0 and q and (inexact[1] or len(inexact[0]) > 1):
+        if inexact and m % d == 0 and q and (inexact[1] or len(inexact[0]) > 1) and \
+                self.on_edges(mode, d)[n < 0]:
             terms = inexact[0]
             signs = [self.sign_range(s)[0] for s, x, y in terms if x.a * 10 ** 38 % y.a]
             if signs and all(s and (s > 0) == (q > 0) for s in signs):
-                q -= 1 if q > 0 else -1
+                return q - 1 if q > 0 else q + 1
+        if mode == "NEAREST-EVEN" and d % 2 == 0 and abs(n) % d == d // 2 and q % 2:
+            q -= 1 if n > 0 else -1
         return q
+
+    def on_edges(self, mode, d):
+        """For n > 0 and n < 0: whether n plus the bias being a multiple of d
+        means that anything less than n is rounded to the number below. Not when
+        rounding a third to the nearest, because that has no half."""
+        up, down = self.BIAS[mode](d)
+        if d == 1:
+            return [mode in ("TRUNCATION", "TOWARD-LESSER"),
+                    mode in ("TRUNCATION", "TOWARD-GREATER")]
+        return [up == 0 or 2 * up == d, down == 0 or -2 * down == d]
 
     def limits(self, it):
         """The range an item can hold, and whether a store cuts to digits."""
@@ -3228,6 +3245,14 @@ class Numbers:
         """rdx:rax = n / d with the rounding of `mode`"""
         self.g128(n)
         if d == 1:
+            if inexact:
+                done = self.new("ok")
+                edges = self.on_edges(mode, d)
+                if not all(edges):
+                    self.e("testq %rdx, %rdx")
+                    self.e("%s %s" % ("js" if edges[0] else "jns", done))
+                self.hair(inexact[0], done)
+                self.label(done)
             return
         if up or down:
             if n.lo >= 0:
@@ -3247,12 +3272,23 @@ class Numbers:
         self.set_reg("r9", ("imm", self.word(d, 1)))
         self.helpers.add("div128")
         self.e("call _cob_div128")
+        edges = self.on_edges(mode, d)
         if mode == "NEAREST-EVEN" and d % 2 == 0:
             # n + half was a multiple of d: a tie, which goes to the even one
             self.pop("rcx")
             ok = self.new("ok")
             self.e("orq %r9, %r8")
             self.e("jne %s" % ok)
+            if inexact:  # unless a quotient in it was cut, so that it is less
+                was = self.hidden_slot(8)
+                sign = self.hidden_slot(8)
+                self.e("movq %%rax, %s" % was)
+                self.e("movq %%rcx, %s" % sign)
+                self.hair(inexact[0], ok)
+                self.e("cmpq %%rax, %s" % was)
+                self.e("jne %s" % ok)
+                self.e("movq %s, %%rcx" % sign)
+                inexact = None
             self.e("testb $1, %al")
             self.e("je %s" % ok)
             self.step_to_zero("rcx")
@@ -3265,6 +3301,9 @@ class Numbers:
 
             def body():
                 self.label(fix)
+                if not all(edges):
+                    self.e("testq %rdx, %rdx")
+                    self.e("%s %s" % ("js" if edges[0] else "jns", ok))
                 self.hair(inexact[0], ok)
                 self.e("jmp %s" % ok)
             self.aside(body)
@@ -3427,7 +3466,8 @@ class Numbers:
                 shared = self.keep_operands(shared, st["dst"])
             for dst in st["dst"]:
                 me = ("ref", {k: v for k, v in dst.items() if k != "round"})
-                if op == "add" and dst["item"].kind == "bin" and not check:
+                if op == "add" and not check and self.whole(st["expr"]) and \
+                        (dst["item"].kind == "bin" or dst["item"].enc == "comp5"):
                     dst["wraps"] = True  # as adding to the register would
                 if op == "compute":
                     exprs.append(shared)
@@ -3440,6 +3480,16 @@ class Numbers:
             self.assign_checked(dst, self.lower(e), flag if check else None)
         if check:
             self.after_check(flag, st["szerr"], st["nszerr"])
+
+    def whole(self, e):
+        """Whether an expression has no decimals anywhere in it."""
+        if e[0] == "bin":
+            return e[1] != "/" and self.whole(e[2]) and self.whole(e[3])
+        if e[0] == "neg":
+            return self.whole(e[1])
+        if e[0] == "ref":
+            return e[1]["item"].kind != "num" or not e[1]["item"].scale
+        return e[0] == "num" and len(e) < 3
 
     def assign_checked(self, dst, f, flag):
         if flag is None:
@@ -3792,7 +3842,7 @@ class Text:
         return x[0] == "ref" and x[1]["item"].kind in ("bin", "num") and x[1]["rs"] is None
 
     def text_digits(self, it):
-        return TEXT_DIGITS[it.size] if it.kind == "bin" else it.pdigits
+        return it.pdigits or TEXT_DIGITS[it.size]
 
     def number_text(self, ref, pool, sign=False):
         """The digits of a number as text: ('lit', ...) or ('mem', ...), like
@@ -3946,7 +3996,13 @@ class Text:
             self.store_bytes(self.addr(dst, pool)[0], data, pool)
             return
         if s[2][0] != "c":
-            raise self.err("MOVE of a variable length to JUSTIFIED %s" % dst["item"].name)
+            m, _ = self.addr(dst, pool)
+            self.parallel_moves([("rdi", ("lea", m)), ("rsi", ("lea", s[1])),
+                                 ("rax", ("reg", s[2][1]))])
+            self.e("movl $%d, %%ecx" % n)
+            self.helpers.add("just")
+            self.e("call _cob_just")
+            return
         k = s[2][1]
         m, _ = self.addr(dst, pool)
         if k >= n:
@@ -4218,7 +4274,10 @@ class Text:
                 it = dst["item"]
                 width = it.size
                 if it.kind in ("bin", "num") and dst["rs"] is None:
-                    width = self.text_digits(it)
+                    # the bytes COBOL gives it, whatever cobasm does with it
+                    width = it.size if it.kind == "bin" else it.pdigits if it.enc == "disp" else \
+                        it.pdigits // 2 + 1 if it.enc == "comp3" else \
+                        next(k for k, d in TEXT_DIGITS.items() if it.pdigits <= d)
                 p = self.mkpool()
                 if dst["rs"] is not None:
                     _, w = self.addr(dst, p)
@@ -4734,6 +4793,22 @@ def runs(sym):
 
 # The run-time routines, as assembly. Each keeps rbx, rbp and r12 to r15.
 HELPERS = {
+    # rax bytes at rsi to the ecx bytes at rdi, against the right edge
+    "just": """
+_cob_just:
+	subq %rax, %rcx
+	jbe 1f
+	movq %rax, %rdx
+	movb $32, %al
+	rep stosb
+	movq %rdx, %rcx
+	rep movsb
+	ret
+1:	subq %rcx, %rsi
+	addq %rax, %rcx
+	rep movsb
+	ret
+""",
     # rdx:rax / r9:r8, signed: quotient in rdx:rax, remainder in r9:r8
     "div128": """
 _cob_div128:
@@ -7127,7 +7202,11 @@ class Gen(Numbers, Text):
                         if op == "!=":
                             self.e("jmp %s" % target)
                         return
-                    raise self.err("ordering against a literal longer than the field")
+                    # when the bytes both have are equal, the rest decides
+                    if extra.lstrip(b" ")[0] > 32:
+                        op = {"<": "<=", ">=": ">"}.get(op, op)
+                    else:
+                        op = {"<=": "<", ">": ">="}.get(op, op)
                 data = data[:n]
             data = self.lit_fill(data, fill, n)
             if n == 1 or op in ("=", "!="):
@@ -7146,7 +7225,7 @@ class Gen(Numbers, Text):
             sb = ("mem", Mem(self.lit(data), 0), ("c", len(data)))
         la, lb = sa[2], sb[2]
         if la[0] == "c" and lb[0] == "c" and la[1] == lb[1] and op in ("=", "!=") and la[1] <= 64:
-            return self.chunk_eq(op, sa[1], sb[1], None, target, pool)
+            return self.fields_eq(op, sa[1], sb[1], la[1], target)
         if la[0] == "c" and lb[0] == "c" and la[1] == lb[1] == 1:
             t = pool.take()
             self.e("movb %s, %s" % (sb[1], reg(t, 1)))
@@ -7163,9 +7242,7 @@ class Gen(Numbers, Text):
 
     def chunk_eq(self, op, ma, mb, data, target, pool):
         """Equality of n bytes at ma with bytes at mb, or with constant data."""
-        n = len(data) if data is not None else None
-        if n is None:
-            raise self.err("internal: chunk_eq needs a length")
+        n = len(data)
         if mb is not None:
             raise self.err("internal")
         return self._chunks(op, ma, lambda i, s, t: self._cmp_imm(ma, i, s, data, t, pool),
@@ -7190,8 +7267,15 @@ class Gen(Numbers, Text):
                 v -= 256
             self.e("cmp%s $%d, %s" % (SUFFIX[s], v, ma.at(i)))
 
-    def _chunks(self, op, ma, emit_cmp, n, target):
-        pool = self.mkpool([r for r in POOL if r not in ma.regs()])
+    def fields_eq(self, op, ma, mb, n, target):
+        """Equality of the n bytes at ma with the n at mb"""
+        def cmp(i, s, t):
+            self.e("mov%s %s, %s" % (SUFFIX[s], mb.at(i), reg(t, s)))
+            self.e("cmp%s %s, %s" % (SUFFIX[s], reg(t, s), ma.at(i)))
+        self._chunks(op, ma, cmp, n, target, mb.regs())
+
+    def _chunks(self, op, ma, emit_cmp, n, target, more=()):
+        pool = self.mkpool([r for r in POOL if r not in ma.regs() and r not in more])
         t = pool.take()
         pieces = []
         i = 0
