@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How the cobasm page works</title>
+<meta name="description" content="COBOL to assembly to machine code to a picture, all in the browser: which parts are COBOL, and how each is checked.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 rx=%223%22 fill=%22%2306110d%22/%3E%3Cpath d=%22M3 4h3v3H3zM7 4h6v3H7zM3 9h6v3H3z%22 fill=%22%23f0b45a%22/%3E%3Cpath d=%22M10 9h3v3h-3z%22 fill=%22%23ff6b57%22/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="article">
+<header class="bar"><h1><a href="./">cobasm</a></h1><p class="lead"></p><nav><a href="./">The machine</a><a href="https://github.com/cobolverse/cobasm">Source</a></nav></header>
+<article>
+<h2 class="title">From a COBOL statement to the bytes that run</h2>
+<p><a href="https://github.com/cobolverse/cobasm">cobasm</a> is a compiler that turns COBOL into x86-64 assembly, with no C library and no runtime underneath. <a href="./">The page</a> shows the rest of the way: the assembly becomes a Linux program, the program runs, and you can stop it anywhere, look, and go back. Nothing is sent to a server.</p>
+
+<h3>What happens when you press Build and run</h3>
+<ol class="path">
+  <li><b>cobasm compiles the COBOL.</b> It is one Python file. The page runs the same file with <a href="https://pyodide.org">Pyodide</a>, which it fetches the first time you change some COBOL. The examples were compiled when the site was built.</li>
+  <li><b>A COBOL program assembles it.</b> <a href="https://github.com/cobolverse/cobasm/blob/main/assembler/COBAS.cbl">COBAS</a> reads the assembly, picks the encoding of each instruction, finds the shortest jumps that reach, lays out the sections and writes a Linux program. cobasm compiled it, and it can assemble itself: choose “The assembler itself” and watch it work.</li>
+  <li><b>The program runs on a small x86-64 machine</b>, written in Rust and compiled to WebAssembly. It keeps a snapshot now and then and runs forward from the nearest one, so any step can be gone back to, and it can find who last wrote a byte.</li>
+  <li><b>COBOL draws it.</b> One COBOL program decides where each byte stands and another which one your pointer is on. The blocks, the letters printed on them and the board are COBOL that <a href="https://github.com/cobolverse/cobgl">cobgl</a> compiles for your graphics card, in <a href="https://github.com/cobolverse/cob3d">cob3d</a>'s scene.</li>
+</ol>
+
+<h3>What you are looking at</h3>
+<table class="wide">
+<tr><th>The curved wall</th><td>The machine code, in order. Each block is a byte, and a gap ends an instruction. Purple is a prefix, gold the opcode, green says which registers or how to find the memory, blue is an offset or address and red a number.</td></tr>
+<tr><th>In front of it</th><td>The sixteen registers, eight bytes each, the highest on the left.</td></tr>
+<tr><th>On the floor</th><td>WORKING-STORAGE, an area for each item. The higher the byte, the higher and brighter the block. Behind the items are the constants, and what is waiting to be displayed. A very big item is a sample of its bytes.</td></tr>
+<tr><th>On the right</th><td>The stack. The arrow is the stack pointer.</td></tr>
+</table>
+<p>What just ran glows gold, what was just written coral, and what was just read mint.</p>
+
+<h3>Things to try</h3>
+<ul>
+  <li>Click a byte of code, flip one of its bits, and put it in the program. One bit can turn an add into a subtract.</li>
+  <li>Click a byte on the floor and ask who wrote it. The machine goes back to that instruction.</li>
+  <li>Click a line number to stop there. It works in the COBOL and in the assembly.</li>
+  <li>Change the assembly. It is assembled again as you type.</li>
+  <li>Let the sort run to the end, then play it backwards.</li>
+  <li>Download the program and run it on Linux. It is the same file.</li>
+</ul>
+<table class="wide keys-table">
+<tr><th><kbd>Space</kbd></th><td>play or pause</td></tr><tr><th><kbd>.</kbd> and <kbd>,</kbd></th><td>one instruction on, one back</td></tr><tr><th><kbd>&gt;</kbd> and <kbd>&lt;</kbd></th><td>one COBOL statement on, one back</td></tr><tr><th><kbd>Home</kbd> and <kbd>End</kbd></th><td>the beginning, the end</td></tr><tr><th><kbd>Ctrl</kbd> <kbd>Enter</kbd></th><td>build and run</td></tr>
+</table>
+
+<h3>Is it right?</h3>
+<p>Each part is held to the real thing on every change:</p>
+<ul>
+  <li><b>The assembler</b> against GNU <code>as</code> and <code>ld</code>. cobasm's test programs, the examples here, the assembler's own source, random programs, random instructions and random section sizes must come out as the same bytes at the same addresses. Assembled by itself, it must make itself again.</li>
+  <li><b>The machine</b> against a real processor. Both run the same programs one instruction at a time, and every register is compared after each. cobasm's test programs must also print on it what GnuCOBOL 3.2 prints.</li>
+  <li><b>cobasm</b> against GnuCOBOL 3.2, with thousands of random programs. <a href="https://github.com/cobolverse/cobasm#tests">Its README</a> has the details.</li>
+</ul>
+<p>COBAS takes the instructions that cobasm writes and their close relatives, not all of x86-64: there is no floating point, and nothing newer than SSE2 but <code>popcnt</code>, <code>tzcnt</code> and <code>lzcnt</code>. The machine has files, a clock and a terminal, but no network, and one process.</p>
+
+<h3>Why bother with assembly?</h3>
+<p>Speed. These are the programs of <a href="https://github.com/cobolverse/cobol-bench">cobol-bench</a>, in milliseconds, the best of five runs on a 4-CPU cloud VM on December 29, 2026. GnuCOBOL 3.2 was run with <code>-O2</code>, and both print the same.</p>
+<div class="scroll"><table class="speed"><thead><tr><th>Program</th><th>GnuCOBOL</th><th>cobasm</th><th>Times as fast</th></tr></thead><tbody>
+<!--SPEED-->
+</tbody></table></div>
+</article>
+</body>
+</html>

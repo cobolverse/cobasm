@@ -13,6 +13,11 @@ python3 cobasm.py -g prog.cbl -o prog           # then: gdb prog, and step throu
 
 One file, Python 3 standard library only.
 
+**[Watch it work](https://cobolverse.github.io/cobasm/)**: write COBOL in the browser, and see every byte of the
+program it becomes run, forwards and backwards. The assembler there is COBOL too ([the site](#the-site)).
+
+[![Every byte of a sorting program, its registers and its WORKING-STORAGE, as blocks](site/card.jpg)](https://cobolverse.github.io/cobasm/)
+
 - **Right:** its output is compared with GnuCOBOL 3.2's on thousands of random programs, and
   with the recorded answers of real ones. What it can't do is an error with a line number,
   never a wrong answer.
@@ -136,6 +141,25 @@ tests/against-gnucobol.sh DIR            # ... or any others, through GnuCOBOL 3
 When a program prints something else than with GnuCOBOL,
 [cobreduce](https://github.com/cobolverse/cobreduce) makes it small:
 `cobreduce.py tests/differs.sh prog.cbl -o small.cbl`.
+
+## The site
+
+| Path | What |
+|---|---|
+| `assembler/COBAS.cbl` | an assembler and linker in COBOL, for the assembly cobasm writes: `cobas < prog.s > prog` |
+| `machine/` | an x86-64 machine in Rust, for the browser (WebAssembly) and the command line. It can go back to any step |
+| `site/cob/` | the COBOL that draws the board: `LAYOUT` places the bytes, `AIM` finds the one pointed at, `BYTES`, `BYTE` and `BOARD` run on the graphics card |
+| `site/app/` | the page: `program.js` from COBOL to a program, `machine.js`, `scene.js`, `editor.js`, `micro.js` and `app.js` |
+| `site/examples/` | the programs it offers |
+| `site/vendor/cob3d/` | [cob3d](https://github.com/cobolverse/cob3d) with [cobgl](https://github.com/cobolverse/cobgl) in it, unchanged; `VERSION` says from which commits |
+
+```
+sh site/build.sh _site                   # needs Rust with wasm32-unknown-unknown, as and ld
+python3 -m http.server -d _site          # and open localhost:8000
+node site/check.mjs _site                # visits it in Chrome, at desktop and phone size
+python3 tests/assembler.py               # the assembler against GNU as and ld, the machine against your processor
+tests/site-gnucobol.sh                   # the site's COBOL with GnuCOBOL
+```
 
 ## Speed
 

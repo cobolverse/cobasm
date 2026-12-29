@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cobasm: watch COBOL become machine code, and run</title>
+<meta name="description" content="Write COBOL. An assembler written in COBOL turns it into a Linux program, and you watch every byte of it run, forwards and backwards.">
+<meta property="og:title" content="cobasm: watch COBOL become machine code, and run">
+<meta property="og:description" content="Every byte of the program, the registers, the stack and WORKING-STORAGE, drawn by COBOL. Step it, rewind it, flip its bits.">
+<meta property="og:image" content="https://cobolverse.github.io/cobasm/card.jpg">
+<meta property="og:url" content="https://cobolverse.github.io/cobasm/">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 16 16%22%3E%3Crect width=%2216%22 height=%2216%22 rx=%223%22 fill=%22%2306110d%22/%3E%3Cpath d=%22M3 4h3v3H3zM7 4h6v3H7zM3 9h6v3H3z%22 fill=%22%23f0b45a%22/%3E%3Cpath d=%22M10 9h3v3h-3z%22 fill=%22%23ff6b57%22/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <h1>cobasm</h1>
+  <p class="lead">COBOL in, machine code out. Watch every byte of it run.</p>
+  <label class="pick">Program <select id="example"></select></label>
+  <nav><a href="how.html">How it works</a><a href="https://github.com/cobolverse/cobasm">Source</a></nav>
+</header>
+<main>
+  <section class="work" aria-label="The program">
+    <div class="tabs" role="tablist">
+      <button id="tab-cobol" role="tab" aria-controls="cobol" aria-selected="true">COBOL</button>
+      <button id="tab-asm" role="tab" aria-controls="asm" aria-selected="false">Assembly</button>
+      <button id="tab-out" role="tab" aria-controls="terminal" aria-selected="false">Terminal</button>
+      <button id="build" title="Ctrl+Enter">Build and run</button>
+    </div>
+    <div id="cobol" class="open" role="tabpanel" aria-labelledby="tab-cobol"></div>
+    <div id="asm" role="tabpanel" aria-labelledby="tab-asm"></div>
+    <p id="said" role="status">Loading the COBOL…</p>
+    <div id="terminal" role="region" aria-label="Terminal">
+      <div id="screen" tabindex="0"><pre id="output"></pre>
+        <form id="type" hidden><label for="typed">Type</label><input id="typed" autocomplete="off" autocapitalize="off" spellcheck="false"><button>Enter</button><button type="button" id="no-more">End of input</button></form></div>
+      <div class="tools"><button id="download">Download the program</button><button id="share">Copy a link</button></div>
+    </div>
+  </section>
+  <section class="board" aria-label="The machine">
+    <canvas id="view" aria-label="Every byte of the program as a block, drawn by COBOL: the machine code on a curved wall, the sixteen registers in front of it, WORKING-STORAGE on the floor and the stack on the right. Drag to turn it, scroll to come closer, click a byte to take it apart."></canvas>
+    <div class="what"><p id="now-cobol"></p><p id="now-asm"></p><p id="now-why"></p></div>
+    <aside id="micro" aria-label="Microscope" hidden></aside>
+    <div id="views" role="group" aria-label="Look at">
+      <button data-view="all" aria-pressed="true">All</button><button data-view="code" aria-pressed="false">Code</button><button data-view="registers" aria-pressed="false">Registers</button><button data-view="data" aria-pressed="false">Data</button><button data-view="stack" aria-pressed="false">Stack</button>
+    </div>
+    <div class="legend"><p><i style="--c:#ffb347">just ran</i><i style="--c:var(--write)">written</i><i style="--c:var(--read)">read</i></p><p id="about"></p></div>
+    <div class="time">
+      <div class="keys" role="group" aria-label="Time">
+        <button data-act="restart" aria-label="To the beginning" title="To the beginning (Home)"><svg viewBox="0 0 20 20"><path d="M4 4h2v12H4zM16 4v12L7 10z"/></svg></button>
+        <button data-act="back-line" aria-label="Back one COBOL statement" title="Back one COBOL statement (&lt;)"><svg viewBox="0 0 20 20"><path d="M10 4v12L2 10zM18 4v12l-8-6z"/></svg></button>
+        <button data-act="back-one" aria-label="Back one instruction" title="Back one instruction (,)"><svg viewBox="0 0 20 20"><path d="M13 4v12L4 10zM14 4h2v12h-2z"/></svg></button>
+        <button data-act="back" id="back" aria-label="Play backwards" title="Play backwards"><svg class="go" viewBox="0 0 20 20"><path d="M15 3v14L4 10z"/></svg><svg class="stop" viewBox="0 0 20 20"><path d="M5 4h4v12H5zM11 4h4v12h-4z"/></svg></button>
+        <button data-act="play" id="play" aria-label="Play" title="Play or pause (Space)"><svg class="go" viewBox="0 0 20 20"><path d="M5 3v14l11-7z"/></svg><svg class="stop" viewBox="0 0 20 20"><path d="M5 4h4v12H5zM11 4h4v12h-4z"/></svg></button>
+        <button data-act="one" aria-label="One instruction" title="One instruction (.)"><svg viewBox="0 0 20 20"><path d="M7 4v12l9-6zM4 4h2v12H4z"/></svg></button>
+        <button data-act="line" aria-label="One COBOL statement" title="One COBOL statement (&gt;)"><svg viewBox="0 0 20 20"><path d="M10 4v12l8-6zM2 4v12l8-6z"/></svg></button>
+        <button data-act="end" aria-label="To the end" title="To the end (End)"><svg viewBox="0 0 20 20"><path d="M14 4h2v12h-2zM4 4v12l9-6z"/></svg></button>
+      </div>
+      <label class="line"><span>Step <b id="steps">0</b></span><input id="time" type="range" min="0" max="0" value="0" step="1" aria-label="Time, in instructions"></label>
+      <label class="fast"><span id="pace"></span><input id="speed" type="range" min="0" max="100" step="0.5" aria-label="Speed"></label>
+    </div>
+  </section>
+</main>
+<script type="module" src="app/app.js"></script>
+</body>
+</html>

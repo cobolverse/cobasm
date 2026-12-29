@@ -2,3 +2,7 @@ __pycache__/
 *.o
 *.s
 !tests/**/*.s
+machine/target/
+/_site/
+/shots*/
+node_modules/
