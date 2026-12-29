@@ -139,8 +139,8 @@ When a program prints something else than with GnuCOBOL,
 
 ## Speed
 
-The programs of [cobol-bench](https://github.com/cobolverse/cobol-bench). Best of five runs on a 4-CPU cloud VM (Dec 29, 2026), GnuCOBOL 3.2 with `-O2`, in milliseconds.
-Both print the same.
+The programs of [cobol-bench](https://github.com/cobolverse/cobol-bench), in milliseconds: the best
+of five runs on a 4-CPU cloud VM (Dec 29, 2026), GnuCOBOL 3.2 with `-O2`. Both print the same.
 
 | program | GnuCOBOL | cobasm | times as fast |
 |---|---:|---:|---:|
