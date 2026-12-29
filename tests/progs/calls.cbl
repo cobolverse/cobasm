@@ -1,0 +1,32 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CALLS.
+      * More than one source file (calls.d), a record they share, and
+      * what comes from the command line and the environment.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       78 MAX VALUE 5.
+       78 TWICE VALUE MAX * 2 + 1.
+       78 GREETING VALUE "HI".
+       01 LIM CONSTANT AS 7.
+       01 T PIC X(MAX) OCCURS TWICE.
+       01 I PIC 99 VALUE 0.
+       01 G USAGE COMP-3. 05 A PIC 9(5) VALUE 7.
+          05 B PIC S9(3) VALUE -2.
+       01 N PIC 99.
+       01 X PIC X(20) VALUE "OLD".
+       01 E EXTERNAL. 05 E1 PIC 9(4).
+       PROCEDURE DIVISION.
+           MOVE GREETING TO T(MAX) T(TWICE). DISPLAY T(MAX) T(11) LIM.
+           DISPLAY FUNCTION LENGTH(G) A B.
+           PERFORM MAX TIMES ADD LIM TO I END-PERFORM. DISPLAY I.
+           ACCEPT N FROM ARGUMENT-NUMBER. DISPLAY N.
+           ACCEPT X FROM COMMAND-LINE. DISPLAY X "|".
+           ACCEPT X FROM ARGUMENT-VALUE. DISPLAY X "|".
+           ACCEPT X FROM ARGUMENT-VALUE. DISPLAY X "|".
+           ACCEPT X FROM ARGUMENT-VALUE ON EXCEPTION DISPLAY "NONE"
+           END-ACCEPT. DISPLAY X "|".
+           ACCEPT X FROM ENVIRONMENT "COBASM_TEST". DISPLAY X "|".
+           ACCEPT X FROM ENVIRONMENT "COBASM_NOT" ON EXCEPTION
+              DISPLAY "NO" END-ACCEPT.
+           MOVE 12 TO E1. CALL "OTHER". DISPLAY E1.
+           STOP RUN.

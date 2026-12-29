@@ -29,13 +29,16 @@ def main():
             count += 1
             base = name[:-4]
             exe = os.path.join(tmp, base)
-            r = subprocess.run([sys.executable, COBASM, os.path.join(progs, name), "-o", exe],
+            more = os.path.join(progs, base + ".d")  # the other sources of this program
+            more = [os.path.join(more, x) for x in sorted(os.listdir(more))] if os.path.isdir(more) else []
+            r = subprocess.run([sys.executable, COBASM, os.path.join(progs, name)] + more + ["-o", exe],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 print("FAIL %s: did not compile\n%s" % (name, r.stderr))
                 failed += 1
                 continue
-            run = subprocess.run([exe], capture_output=True, timeout=30, cwd=tmp)
+            run = subprocess.run([exe, "one", "two x"], capture_output=True, timeout=30, cwd=tmp,
+                                 env=dict(os.environ, COBASM_TEST="it works"))
             want = open(os.path.join(progs, base + ".out"), "rb").read()
             if run.stdout != want:
                 failed += 1

@@ -23,7 +23,7 @@ import tempfile
 import time
 from math import gcd
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 class CobolError(Exception):
@@ -483,6 +483,63 @@ def programs(toks):
     return out or [[]]
 
 
+def constants(toks):
+    """Level 78, and 01 ... CONSTANT AS: put the value where the name is."""
+    known = {}
+
+    def value(k):
+        """The value that begins at token k: a literal, or a sum of whole numbers"""
+        t = toks[k]
+        if t.kind == "word" and t.val in FIGURATIVE or toks[k + 1].is_(".") and t.val not in known:
+            return t
+        now, op = None, "+"
+        while not toks[k].is_("."):
+            t = known.get(toks[k].val, toks[k]) if toks[k].kind == "word" else toks[k]
+            if toks[k + 1].is_(".") and now is None:
+                return t
+            if op is None and t.kind == "punct" and t.val in ("+", "-", "*", "/"):
+                op = t.val
+            elif op and t.kind == "num" and re.fullmatch(r"[+-]?\d+", str(t.val)) and \
+                    (op != "/" or int(t.val)):
+                n = int(t.val)
+                now = {"+": lambda: (now or 0) + n, "-": lambda: now - n, "*": lambda: now * n,
+                       "/": lambda: int(now / n)}[op]()
+                op = None
+            else:
+                raise CobolError("the value of a constant is a literal, or whole numbers with "
+                                 "+ - * / between them", t.line)
+            k += 1
+        return Tok("num", str(now), str(now), toks[k].line, True)
+
+    out = []
+    i = 0
+    begins = True  # an entry of the data division
+    while i < len(toks):
+        t = toks[i]
+        nxt = toks[i + 1:i + 5]
+        if begins and t.kind == "num" and len(nxt) == 4 and nxt[0].kind == "word" and (
+                t.val == "78" or t.val in ("1", "01") and nxt[1].is_("CONSTANT")):
+            k = i + 2
+            while toks[k].is_("CONSTANT", "IS", "GLOBAL", "AS", "VALUE"):
+                k += 1
+            known[nxt[0].val] = value(k)
+            while not toks[k].is_("."):
+                k += 1
+            i = k + 1
+            continue
+        begins = t.is_(".")
+        if known and t.kind == "word" and t.val in known:
+            c = known[t.val]
+            t = Tok(c.kind, c.val, c.raw, t.line, t.sp)
+        elif known and t.kind == "pic" and "(" in t.raw:
+            raw = re.sub(r"\(([A-Za-z][\w-]*)\)", lambda m: "(%s)" % (
+                known[m[1].upper()].val if m[1].upper() in known else m[1]), t.raw)
+            t = Tok(t.kind, raw if t.val == t.raw else raw.upper(), raw, t.line, t.sp)
+        out.append(t)
+        i += 1
+    return out
+
+
 # ---------------------------------------------------------------------------
 # data items
 # ---------------------------------------------------------------------------
@@ -497,7 +554,7 @@ FIGURATIVE = {
 
 BINARY_USAGE = {
     "BINARY-CHAR": 1, "BINARY-SHORT": 2, "BINARY-LONG": 4,
-    "BINARY-DOUBLE": 8, "BINARY-C-LONG": 8,
+    "BINARY-DOUBLE": 8, "BINARY-C-LONG": 8, "BINARY-LONG-LONG": 8,
 }
 DISPLAY_DIGITS = {1: 3, 2: 5, 4: 10, 8: 20}
 
@@ -517,6 +574,7 @@ class Item:
         self.digits = 0
         self.occurs = None
         self.redefines = None
+        self.external = False  # one record for all programs that have it
         self.value = None  # ('str', bytes) ('num', int) ('fig', bytes) ('all', bytes)
         self.conds = []  # 88 levels: list of (name, [(lo, hi or None)])
         self.offset = 0
@@ -1564,6 +1622,11 @@ class Parser(FileParser, SortParser):
                 it.signed = True
             elif self.accept("UNSIGNED"):
                 it.signed = False
+            elif self.at("EXTERNAL", "IS") and it.level in (1, 77) and it.name and \
+                    (self.at("EXTERNAL") or self.peek(1).is_("EXTERNAL")):
+                self.accept("IS")
+                self.next()
+                it.external = True
             elif self.at("SYNC", "SYNCHRONIZED", "EXTERNAL", "GLOBAL"):
                 raise CobolError("%s is not supported" % tok.val, tok.line)
             else:
@@ -1753,8 +1816,9 @@ class Parser(FileParser, SortParser):
                 raise CobolError("condition name %s is unknown or ambiguous" % name, tok.line)
             cn = cands[0]
             subs = []
-            if self.at("(") and cn.parent.dims:
-                subs = self.paren_list()
+            if self.at("(") and cn.parent.dims_count() > 0:
+                self.next()
+                subs = self.subscripts()
             return ("cond", cn, subs)
         it = self.lookup(name, quals, tok.line)
         ref = {"item": it, "subs": [], "rs": None, "rl": None, "line": tok.line}
@@ -1788,6 +1852,7 @@ class Parser(FileParser, SortParser):
 
     FUNCTIONS = {"LENGTH", "MOD", "REM", "MAX", "MIN", "ABS", "UPPER-CASE", "LOWER-CASE",
                  "REVERSE", "INTEGER", "INTEGER-PART", "ORD", "SUM", "TRIM", "CHAR", "NUMVAL",
+                 "INTEGER-OF-DATE", "DATE-OF-INTEGER",
                  "CURRENT-DATE", "WHEN-COMPILED"}
 
     def function(self):
@@ -2309,7 +2374,7 @@ class Parser(FileParser, SortParser):
         st["after"] = test_after
         if self.accept("UNTIL"):
             st["kind"] = "until"
-            st["cond"] = self.condition()
+            st["cond"] = ("rel", "=", ("num", 0), ("num", 1)) if self.accept("EXIT") else self.condition()
         elif self.accept("VARYING"):
             st["kind"] = "varying"
             k, var = self.identifier()
@@ -2430,7 +2495,22 @@ class Parser(FileParser, SortParser):
                 src = "YYYYDDD"
             if self.mnemonics.get(src, src) in ("SYSIN", "CONSOLE"):
                 src = None
-            elif src not in ("DATE", "YYYYMMDD", "DAY", "YYYYDDD", "TIME", "DAY-OF-WEEK"):
+            elif src in ("ENVIRONMENT", "ARGUMENT-VALUE"):
+                st = {"op": "accept", "dst": dst, "from": src}
+                if src == "ENVIRONMENT":
+                    st["name"] = self.operand()
+                while True:
+                    neg = self.at("NOT") and self.peek(1).is_("ON", "EXCEPTION")
+                    if neg:
+                        self.next()
+                    if not self.at("EXCEPTION") and not (self.at("ON") and self.peek(1).is_("EXCEPTION")):
+                        break
+                    self.accept("ON")
+                    self.next()
+                    st["good" if neg else "end"] = self.statements({"NOT", "ON", "EXCEPTION"})
+                self.accept("END-ACCEPT")
+                return st
+            elif src not in ("ARGUMENT-NUMBER", "COMMAND-LINE", "DATE", "YYYYMMDD", "DAY", "YYYYDDD", "TIME", "DAY-OF-WEEK"):
                 raise CobolError("ACCEPT FROM %s is not supported" % tok.raw, tok.line)
         self.accept("END-ACCEPT")
         return {"op": "accept", "dst": dst, "from": src}
@@ -2618,6 +2698,15 @@ class Parser(FileParser, SortParser):
         return "pointer", self.identifier()[1]
 
     def st_SET(self):
+        if self.accept("ENVIRONMENT"):
+            name = self.operand()
+            self.expect("TO")
+            value = self.operand()
+            on = (b"TRUE", b"YES", b"Y", b"ON", b"1", b"T")
+            off = (b"FALSE", b"NO", b"N", b"OFF", b"0", b"F")
+            if name != ("str", b"COB_LS_SPLIT") or value[0] != "str" or value[1].upper() not in on + off:
+                raise self.err("SET ENVIRONMENT is supported for COB_LS_SPLIT, with TRUE or FALSE")
+            return {"op": "ls_split", "on": value[1].upper() in on}
         tgt = []
         save = self.i
         depth = 0
@@ -2653,7 +2742,7 @@ class Parser(FileParser, SortParser):
         if self.accept("DOWN"):
             self.expect("BY")
             return {"op": "add", "expr": self.expr(), "dst": [x[1] for x in tgt], "sign": -1}
-        raise self.err("unsupported SET")
+        raise self.err("this SET is not supported")
 
     def st_INSPECT(self):
         k, ref = self.identifier()
@@ -2766,8 +2855,12 @@ Item.dims_count = _dims_count
 def classify(it):
     """What an elementary item is, from its PICTURE and USAGE."""
     if it.children:
-        if it.pic or it.usage:
-            raise CobolError("a group item cannot have PICTURE or USAGE", it.line)
+        if it.pic:
+            raise CobolError("a group item cannot have a PICTURE", it.line)
+        if it.usage:  # it is that of the items in it
+            for ch in it.children:
+                ch.usage = ch.usage or it.usage
+            it.usage = None
         it.kind = "group"
         for ch in it.children:
             classify(ch)
@@ -2958,6 +3051,10 @@ def text_to_number(text, ints, scale):
 
 def finish_items(parser):
     """Sizes, offsets, dimensions and the initial storage image."""
+    shared = {}
+    for rec in parser.records:
+        if rec.external and shared.setdefault(rec.name, rec) is not rec:
+            rec.redefines = shared[rec.name]
     for rec in parser.records:
         classify(rec)
     find_raw(parser)
@@ -2996,12 +3093,10 @@ def finish_items(parser):
     room = {}  # a record that redefines another may be the longer one
     for rec in parser.records:
         size_of(rec)
-        if rec.occurs:
-            raise CobolError("OCCURS at level 01 is not allowed", rec.line)
         base = rec
         while base.redefines is not None:
             base = base.redefines
-        room[id(base)] = max(room.get(id(base), 0), rec.size)
+        room[id(base)] = max(room.get(id(base), 0), rec.size * (rec.occurs or 1))
     for rec in parser.records:
         base = rec
         while base.redefines is not None:
@@ -4607,6 +4702,15 @@ class Numbers:
         return Int("hid", slot, None, f.n.lo, f.n.hi)
 
     def func_number(self, name, args):
+        if name in ("INTEGER-OF-DATE", "DATE-OF-INTEGER"):
+            t = self.temp(18)
+            self.assign(t, self.lower(args[0]))
+            self.e("movq %s, %%rax" % self.addr(t, self.mkpool())[0])
+            self.helpers.add("dates")
+            self.e("call _cob_%s" % ("days" if name == "INTEGER-OF-DATE" else "date"))
+            slot = self.hidden_slot(8)
+            self.e("movq %%rax, %s" % slot)
+            return Frac(Int("hid", slot, None, 0, 99999999))
         if name == "NUMVAL":
             pool = self.mkpool()
             s = self.alnum_src(args[0], pool)
@@ -5702,6 +5806,52 @@ class Text:
         return b" " * it.size
 
     # --- ACCEPT
+    def accept_outside(self, st):
+        """ACCEPT from the environment and the command line"""
+        dst, what = st["dst"][0], st["from"]
+        if what == "ARGUMENT-NUMBER":
+            at = self.slot()
+            self.e("movq ARGS(%rip), %rax")
+            self.e("movq (%rax), %rax")
+            self.e("decq %rax")
+            self.e("movq %%rax, %s" % at)
+            t = self.temp(9)
+            self.assign(t, Frac(Int("hid", str(at), None, 0, 1 << 30)))
+            self.move(dst, ("ref", t))
+            return
+        self.helpers.add("args")
+        if what == "ENVIRONMENT":
+            x = self.alnum_src(st["name"], self.mkpool())
+            if x[0] == "lit":
+                m, ln = Mem(self.lit(x[1]), 0), ("imm", len(x[1]))
+            else:
+                m, ln = x[1], ("imm", x[2][1]) if x[2][0] == "c" else ("reg", x[2][1])
+            self.parallel_moves([("rsi", ("lea", m)), ("rcx", ln)])
+        self.e("call _cob_%s" % {"ENVIRONMENT": "getenv", "ARGUMENT-VALUE": "nextarg",
+                                 "COMMAND-LINE": "command"}[what])
+        at, size = self.slot(), self.slot()
+        self.e("movq %%rsi, %s" % at)
+        self.e("movq %%rcx, %s" % size)
+        none, done = self.new("none"), self.new("done")
+
+        def text(pool):
+            a, b = pool.take(), pool.take()
+            self.e("movq %s, %%%s" % (at, a))
+            self.e("movq %s, %%%s" % (size, b))
+            return Mem("", 0, a), ("r", b)
+        if what != "COMMAND-LINE":
+            self.e("testq %rcx, %rcx")
+            self.e("js %s" % none)
+        self.move(dst, ("ref", self.memref(text)))
+        if what != "COMMAND-LINE":
+            self.gen_stmts(st.get("good", []))
+            self.e("jmp %s" % done)
+            self.label(none)
+            if what == "ENVIRONMENT":
+                self.move(dst, ("fig", b" "))
+            self.gen_stmts(st.get("end", []))
+            self.label(done)
+
     def g_accept(self, st):
         dst = st["dst"][0]
         if st["from"] is None:
@@ -5716,6 +5866,9 @@ class Text:
                 self.e("movq %s, %%%s" % (slot, r))
                 return Mem("ALINE", 0), ("r", r)
             self.move(dst, ("ref", self.memref(line)))
+            return
+        if st["from"] in OUTSIDE:
+            self.accept_outside(st)
             return
         self.helpers.add("now")
         sec, hun = self.slot(), self.slot()
@@ -5792,7 +5945,209 @@ def runs(sym):
 
 
 # The run-time routines, as assembly. Each keeps rbx, rbp and r12 to r15.
+OUTSIDE = ("ENVIRONMENT", "ARGUMENT-VALUE", "ARGUMENT-NUMBER", "COMMAND-LINE")
+
 HELPERS = {
+    # rax = yyyymmdd <-> the day it is, with 1601-01-01 as day 1. What is no date or day gives 0.
+    # Years begin in March on the way, so that a leap day is the last of its year.
+    "dates": """
+_cob_days:
+	cmpq $16010101, %rax
+	jb 9f
+	cmpq $99991231, %rax
+	ja 9f
+	pushq %rax
+	xorl %edx, %edx
+	movl $100, %ecx
+	divl %ecx
+	movl %edx, %r10d
+	xorl %edx, %edx
+	movl $100, %ecx
+	divl %ecx
+	movl %eax, %r9d
+	leal -3(%rdx), %r8d
+	cmpl $3, %edx
+	jae 1f
+	leal 9(%rdx), %r8d
+	decl %r9d
+1:	imull $153, %r8d, %eax
+	addl $2, %eax
+	xorl %edx, %edx
+	movl $5, %ecx
+	divl %ecx
+	leal -584694(%rax,%r10), %esi
+	imull $365, %r9d, %eax
+	addl %eax, %esi
+	movl %r9d, %eax
+	shrl $2, %eax
+	addl %eax, %esi
+	movl %r9d, %eax
+	xorl %edx, %edx
+	movl $100, %ecx
+	divl %ecx
+	subl %eax, %esi
+	shrl $2, %eax
+	addl %esi, %eax
+	pushq %rax
+	call _cob_date
+	popq %rcx
+	popq %rdx
+	cmpq %rax, %rdx
+	movl %ecx, %eax
+	je 8f
+9:	xorl %eax, %eax
+8:	ret
+_cob_date:
+	leaq -1(%rax), %rdx
+	cmpq $3067671, %rdx
+	jae 9b
+	addl $584693, %eax
+	xorl %edx, %edx
+	movl $146097, %ecx
+	divl %ecx
+	movl %eax, %r8d
+	movl %edx, %esi
+	movl %edx, %edi
+	movl %esi, %eax
+	xorl %edx, %edx
+	movl $1460, %ecx
+	divl %ecx
+	subl %eax, %edi
+	movl %esi, %eax
+	xorl %edx, %edx
+	movl $36524, %ecx
+	divl %ecx
+	addl %eax, %edi
+	movl %esi, %eax
+	xorl %edx, %edx
+	movl $146096, %ecx
+	divl %ecx
+	subl %eax, %edi
+	movl %edi, %eax
+	xorl %edx, %edx
+	movl $365, %ecx
+	divl %ecx
+	movl %eax, %r9d
+	imull $365, %r9d, %ecx
+	subl %ecx, %esi
+	movl %r9d, %ecx
+	shrl $2, %ecx
+	subl %ecx, %esi
+	movl %r9d, %eax
+	xorl %edx, %edx
+	movl $100, %ecx
+	divl %ecx
+	addl %eax, %esi
+	imull $400, %r8d
+	addl %r8d, %r9d
+	leal 2(%rsi,%rsi,4), %eax
+	xorl %edx, %edx
+	movl $153, %ecx
+	divl %ecx
+	movl %eax, %edi
+	imull $153, %edi, %eax
+	addl $2, %eax
+	xorl %edx, %edx
+	movl $5, %ecx
+	divl %ecx
+	subl %eax, %esi
+	addl $3, %edi
+	cmpl $12, %edi
+	jbe 1f
+	subl $12, %edi
+	incl %r9d
+1:	imull $10000, %r9d, %eax
+	imull $100, %edi, %edi
+	addl %edi, %eax
+	leal 1(%rax,%rsi), %eax
+	ret
+""",
+    # MOVE ALL: rcx bytes at rdi, from the rdx bytes at rsi again and again
+    "repeat": """
+_cob_repeat:
+	xorl %r8d, %r8d
+1:	testq %rcx, %rcx
+	jle 2f
+	movb (%rsi,%r8), %al
+	movb %al, (%rdi)
+	incq %rdi
+	decq %rcx
+	incq %r8
+	cmpq %rdx, %r8
+	jb 1b
+	xorl %r8d, %r8d
+	jmp 1b
+2:	ret
+""",
+    # ARGS has the address of argc, argv and, after a zero, the environment
+    "args": """
+_cob_getenv:
+	testq %rcx, %rcx
+	jle 5f
+	cmpb $32, -1(%rsi,%rcx)
+	jne 1f
+	decq %rcx
+	jmp _cob_getenv
+1:	movq ARGS(%rip), %r8
+	movq (%r8), %rax
+	leaq 16(%r8,%rax,8), %r8
+2:	movq (%r8), %rdi
+	addq $8, %r8
+	testq %rdi, %rdi
+	je 5f
+	xorl %edx, %edx
+3:	movb (%rsi,%rdx), %al
+	cmpb %al, (%rdi,%rdx)
+	jne 2b
+	incq %rdx
+	cmpq %rcx, %rdx
+	jb 3b
+	cmpb $61, (%rdi,%rdx)
+	jne 2b
+	leaq 1(%rdi,%rdx), %rsi
+_cob_strlen:
+	xorl %ecx, %ecx
+4:	cmpb $0, (%rsi,%rcx)
+	je 6f
+	incq %rcx
+	jmp 4b
+5:	movq $-1, %rcx
+6:	ret
+_cob_nextarg:
+	movq ARGS(%rip), %r8
+	movq ARGK(%rip), %rax
+	incq %rax
+	cmpq (%r8), %rax
+	jae 5b
+	movq %rax, ARGK(%rip)
+	movq 8(%r8,%rax,8), %rsi
+	jmp _cob_strlen
+_cob_command:
+	movq ARGS(%rip), %r8
+	leaq ALINE(%rip), %rdi
+	xorl %ecx, %ecx
+	movl $1, %edx
+1:	cmpq (%r8), %rdx
+	jae 4f
+	cmpl $1, %edx
+	je 2f
+	movb $32, (%rdi,%rcx)
+	incq %rcx
+2:	movq 8(%r8,%rdx,8), %rsi
+3:	cmpq $8000, %rcx
+	jae 4f
+	movb (%rsi), %al
+	incq %rsi
+	testb %al, %al
+	je 5f
+	movb %al, (%rdi,%rcx)
+	incq %rcx
+	jmp 3b
+5:	incq %rdx
+	jmp 1b
+4:	movq %rdi, %rsi
+	ret
+""",
     # rcx bytes at rsi, without the spaces at an end
     "trim": """
 _cob_trim_right:
@@ -6922,8 +7277,17 @@ _cob_freadl:
 	call 20f
 	cmpl $10, %r8d
 	je 6f
-55:	movl $6, %ebx
+55:	cmpq $0, LSCUT(%rip)
+	jne 56f
+	movl $6, %ebx
 	jmp 8f
+56:	movl $4, %ebx
+57:	incq %rcx
+	call 20f
+	cmpl $-1, %r8d
+	je 8f
+	cmpl $10, %r8d
+	jne 57b
 6:	incq %rcx
 	jmp 8f
 7:	xorl %ecx, %ecx
@@ -8064,6 +8428,11 @@ class Files:
 class Programs:
     """The part of the code generator that knows CALL between programs."""
 
+    def g_ls_split(self, st):
+        if any(p.files for p in self.programs):
+            self.cuts = True
+            self.e("movq $%d, LSCUT(%%rip)" % (not st["on"]))
+
     def g_wait(self, st):
         self.helpers.add("accept")
         self.e("call _cob_accept")
@@ -8266,6 +8635,7 @@ class Gen(Numbers, Text, Files, Programs):
             len(st["args"]) for _, stmts, _, _ in whole.paras for st in walk_statements(stmts or [])
             if st["op"] == "invoke"])
         self.file_blocks = []
+        self.cuts = False
         self.relative = False
         self.sorts = []
         self.leave = None
@@ -8687,7 +9057,7 @@ class Gen(Numbers, Text, Files, Programs):
             return ("mem", m, ln)
         if k == "func":
             return self.function_text(src[1], src[2], pool)
-        raise self.err("cannot move %r" % (src,))
+        raise self.err("this expression can't be used here; COMPUTE an item and use that")
 
     def lit_fill(self, data, fill, n):
         if fill is None:  # ALL literal
@@ -8834,8 +9204,14 @@ class Gen(Numbers, Text, Files, Programs):
         else:
             dl = ("reg", dl[1])
         if s[0] == "lit":
+            if s[2] is None and len(s[1]) > 1:
+                self.helpers.add("repeat")
+                self.parallel_moves([("rdi", ("lea", dm)), ("rcx", dl),
+                                     ("rsi", ("lea", Mem(self.lit(s[1]), 0))), ("rdx", ("imm", len(s[1])))])
+                self.e("call _cob_repeat")
+                return
             if s[2] is None:
-                raise self.err("MOVE ALL to a variable length is not supported")
+                s = ("lit", b"", s[1])
             data = s[1] if s[1] else s[2]
             sm, sl = Mem(self.lit(data), 0), ("imm", len(data))
             if s[2] != b" " and not s[1]:
@@ -9124,7 +9500,7 @@ class Gen(Numbers, Text, Files, Programs):
                                "MOVE it to an item first" % x[1])
             t["item"].digits = self.text_digits(like) if like.kind == "num" else like.digits
         else:
-            digits = 9 if max(abs(f.n.lo), abs(f.n.hi)) < 1 << 60 else 18
+            digits = 8 if x[1] == "DATE-OF-INTEGER" else 9 if max(abs(f.n.lo), abs(f.n.hi)) < 1 << 60 else 18
             t["item"].digits, t["item"].signed = digits, False
             if f.n.lo < 0:
                 # GnuCOBOL shows a minus, and no plus
@@ -9972,6 +10348,10 @@ class Gen(Numbers, Text, Files, Programs):
         self.e(".text")
         self.out.append(".globl _start")
         self.label("_start")
+        self.uses_args = any(st["op"] == "accept" and st["from"] in OUTSIDE
+                             for p in self.programs for x in p.paras for st in walk_statements(x[1] or []))
+        if self.uses_args:
+            self.e("movq %rsp, ARGS(%rip)")
         for n, p in enumerate(self.programs):
             self.program(p, n)
         self.emit_helpers()
@@ -10243,6 +10623,8 @@ class Gen(Numbers, Text, Files, Programs):
         out = []
         if "string" in h:
             out += ["SBASE:\t.skip 8", "SDST:\t.skip 8", "SEND:\t.skip 8", "SOVR:\t.skip 8"]
+        if self.file_blocks or self.cuts:
+            out += ["LSCUT:\t.skip 8"]
         if self.file_blocks:
             out += ["FNAME:\t.skip 4200", ".balign 64"]
             out += ["%s:\t.skip 65728" % f.label for f in self.file_blocks]
@@ -10255,7 +10637,11 @@ class Gen(Numbers, Text, Files, Programs):
             out += ["ICOPY:\t.skip %d" % (self.inspect_room + 16),
                     "IMARK:\t.skip %d" % (self.inspect_room + 16)]
         if "accept" in h:
-            out += ["IPOS:\t.skip 8", "IEND:\t.skip 8", "IBUF:\t.skip 4096", "ALINE:\t.skip 8192"]
+            out += ["IPOS:\t.skip 8", "IEND:\t.skip 8", "IBUF:\t.skip 4096"]
+        if "accept" in h or "args" in h:
+            out += ["ALINE:\t.skip 8192"]
+        if self.uses_args:
+            out += ["ARGS:\t.skip 8", "ARGK:\t.skip 8"]
         return out
 
     def emit_helpers(self):
@@ -10489,12 +10875,16 @@ def find_recursion(programs):
         p.recursive = p.program_id in seen
 
 
-def compile_source(text, free=False, opts=None, folders=("",)):
+def compile_source(text, free=False, opts=None, folders=("",), more=()):
+    """The assembly of a program. `more` is the other source files it is made of: (name, text)"""
     opts = opts or {}
-    directives = Directives({k.upper(): v for k, v in opts.get("define", {}).items()})
-    toks = tokenize(read_source(text, free, directives))
-    toks = Library(list(folders), free, directives).expand(toks)
-    parts = programs(toks)
+    parts = []
+    for name, src in [(None, text)] + list(more):
+        directives = Directives({k.upper(): v for k, v in opts.get("define", {}).items()})
+        toks = tokenize(read_source(src, free, directives, name))
+        here = [os.path.dirname(name)] if name else []
+        toks = Library(here + list(folders), free, directives).expand(toks)
+        parts += [constants(part) for part in programs(toks)]
     names = []
     for part in parts:
         for k, t in enumerate(part):
@@ -10519,6 +10909,7 @@ def compile_source(text, free=False, opts=None, folders=("",)):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="cobasm", description="COBOL to x86-64 assembly")
     ap.add_argument("source")
+    ap.add_argument("more", nargs="*", help="sources of the programs it CALLs")
     ap.add_argument("-o", dest="output")
     ap.add_argument("-S", action="store_true", help="write the assembly and stop")
     ap.add_argument("--free", action="store_true", help="free-format source")
@@ -10532,13 +10923,17 @@ def main(argv=None):
     a = ap.parse_args(argv)
     with open(a.source, encoding="latin-1") as f:
         text = f.read()
+    more = []
+    for name in a.more:
+        with open(name, encoding="latin-1") as f:
+            more.append((name, f.read()))
     define = {}
     for d in a.D:
         name, _, value = d.partition("=")
         define[name] = int(value) if re.fullmatch(r"-?\d+", value) else value or 1
     try:
         asm = compile_source(text, a.free, {"epoll_spin": a.epoll_spin, "define": define},
-                             [os.path.dirname(a.source)] + a.I)
+                             [os.path.dirname(a.source)] + a.I, more)
     except CobolError as ex:
         where = ":%d" % ex.line if ex.line else ""
         print("%s%s: error: %s" % (getattr(ex.line, "file", None) or a.source, where, ex),
