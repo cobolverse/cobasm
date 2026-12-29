@@ -1,0 +1,108 @@
+# Checks the site, the assembler and the machine, and puts the site on https://cobolverse.github.io/cobasm/.
+# Pull requests build and check it, and visit it on Windows through Direct3D 11, which most Windows graphics
+# cards go through; main also deploys it.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  assembler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The assembler against GNU as and ld, the machine against this processor
+        run: python3 tests/assembler.py --programs 150 --instructions 200
+      - name: GnuCOBOL takes the site's COBOL, and gets the same from it
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gnucobol3
+          tests/site-gnucobol.sh
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the site
+        run: |
+          rustup target add wasm32-unknown-unknown
+          sh site/build.sh _site
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: _site
+      - name: Visit it in Chrome, at desktop and phone size
+        run: |
+          npm install --no-save --no-audit --no-fund playwright-core@1
+          node site/check.mjs _site
+        env:
+          SHOTS: shots
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: shots
+          path: shots
+          if-no-files-found: ignore
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: _site
+
+  direct3d:
+    # Direct3D 11 in software (WARP), so the runner needs no graphics card.
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: _site
+      - name: Visit it in Chrome on Direct3D 11
+        shell: bash
+        run: |
+          npm install --no-save --no-audit --no-fund playwright-core@1
+          node site/check.mjs _site
+        env:
+          ANGLE: d3d11-warp
+          MUST_BE: Direct3D11
+          SHOTS: shots-d3d11
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: shots-d3d11
+          path: shots-d3d11
+          if-no-files-found: ignore
+
+  deploy:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [assembler, build, direct3d]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
