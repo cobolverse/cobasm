@@ -148,7 +148,7 @@ When a program prints something else than with GnuCOBOL,
 |---|---|
 | `assembler/COBAS.cbl` | an assembler and linker in COBOL, for the assembly cobasm writes: `cobas < prog.s > prog` |
 | `machine/` | an x86-64 machine in Rust, for the browser (WebAssembly) and the command line. It can go back to any step |
-| `site/cob/` | the COBOL that draws the board: `LAYOUT` places the bytes, `AIM` finds the one pointed at, `BYTES`, `BYTE` and `BOARD` run on the graphics card |
+| `site/cob/` | the COBOL that draws the board: `LAYOUT` works out where the bytes go, `SETTLE` flies them in, `RISE` says how far each stands out and whether it is glass, and `BYTE` and `BOARD` run on the graphics card. The rest is cob3d's: the blocks are a crowd of it |
 | `site/app/` | the page: `program.js` from COBOL to a program, `machine.js`, `scene.js`, `editor.js`, `micro.js` and `app.js` |
 | `site/examples/` | the programs it offers |
 | `site/vendor/cob3d/` | [cob3d](https://github.com/cobolverse/cob3d) with [cobgl](https://github.com/cobolverse/cobgl) in it, unchanged; `VERSION` says from which commits |

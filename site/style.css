@@ -75,7 +75,7 @@ i.k { color: var(--gold); } i.s { color: #b7e58f; } i.n { color: var(--read); } 
 #views button { border-radius: 0; padding: 5px 11px; font-size: 14px; background: #0a1a14e0; }
 #views button:first-child { border-radius: 4px 0 0 4px; } #views button:last-child { border-radius: 0 4px 4px 0; }
 #views button[aria-pressed=true] { background: var(--gold); color: #1c1203; }
-.legend { position: absolute; right: 20px; bottom: 92px; max-width: 48ch; text-align: right; color: var(--dim); font-size: 14px; pointer-events: none; background: #0a1a14e0; padding: 5px 10px; border-radius: 4px; }
+.legend { position: absolute; right: 20px; bottom: 132px; max-width: 48ch; text-align: right; color: var(--dim); font-size: 14px; pointer-events: none; background: #0a1a14e0; padding: 5px 10px; border-radius: 4px; }
 .legend p { margin: 0; }
 .legend i { font-style: normal; margin-left: 12px; } .legend i::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 5px; border-radius: 2px; background: var(--c); vertical-align: -1px; }
 

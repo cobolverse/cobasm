@@ -81,6 +81,17 @@ await visit('desk', '', { viewport: { width: 1280, height: 800 } }, async ({ pag
   await page.click('[data-act=line]'); check('desk: one statement on', await page.evaluate(at('at.program.statements.has(Number(pc.registers()[16]))')));
   await page.click('#back'); await until(() => window.board.pc.steps < 4000); await still(page); check('desk: it runs backwards', true);
 
+  // A tower on the floor is found by its side, near its top, as well as by its front.
+  await page.evaluate(at(`(() => { const d = scene.slots.D[0]; window.board.look('data', true); window.top_ = [...Array(d.cells).keys()].map(i => d.first + i).reduce((a, b) => (scene.blocks.paints[b * 4] > scene.blocks.paints[a * 4] ? b : a)); })()`)); await page.waitForTimeout(400);
+  const tower = await page.evaluate(at(`(() => { const n = window.top_, p = scene.spot(n), s = scene.blocks.places[n * 4 + 3], tall = scene.blocks.forms[n * 4 + 2] * s, q = engine.pin([p[0], p[1] + tall * 0.97, p[2] + s * 0.46]); return [n, scene.pick(q.x, q.y)]; })()`));
+  check('desk: a tower is under the pointer by its side', tower[0] === tower[1], tower);
+
+  // One COBOL line's bytes, and the rest of the code glass.
+  await page.click('#glass'); await page.waitForTimeout(1200);
+  const glass = await page.evaluate(at(`(() => { const line = scene.glass, all = at.program.code.map(c => [at.program.cobol(c.at) === line, scene.blocks.forms[c.slot * 4 + 3]]); return { line, of: all.filter(a => a[0]).length, seen: all.filter(a => a[0]).every(a => a[1] < 0.5), clear: all.filter(a => !a[0]).every(a => a[1] > 0.5) }; })()`));
+  check('desk: the rest of the code is glass', glass.line > 0 && glass.of > 0 && glass.seen && glass.clear, glass); await picture('glass');
+  await page.click('#glass'); await page.waitForTimeout(1200); check('desk: and is there again', await page.evaluate(at('at.program.code.every(c => scene.blocks.forms[c.slot * 4 + 3] === 0)')));
+
   // The microscope, with a click on the board itself.
   await page.evaluate(at(`window.board.look('code', true)`)); await page.waitForTimeout(300);
   const byte = 'at.program.code.find(c => c.slot && /^\\s*addq/.test(at.program.text[c.line - 1])).slot';

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # The site's COBOL has to be everyone's COBOL: GnuCOBOL compiles all of it, the examples print the same with it as with
-# cobasm, and the assembler it builds writes the same bytes as the one cobasm builds. Needs cobc, as and ld.
+# cobasm, and the assembler it builds writes the same bytes as the one cobasm builds. Needs cobc, as, ld and node.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 bad=0; say() { echo "$1"; case $1 in FAIL*) bad=1 ;; esac; }
+node site/books.mjs "$tmp/books"
 for f in site/cob/*.cob; do
-  if cobc -fsyntax-only -std=default -I site/cob -I site/vendor/cob3d/cobol "$f" 2>"$tmp/said"; then say "ok   $f compiles"; else say "FAIL $f"; head -5 "$tmp/said"; fi
+  if cobc -fsyntax-only -std=default -I site/cob -I "$tmp/books" -I site/vendor/cob3d/cobol "$f" 2>"$tmp/said"; then say "ok   $f compiles"; else say "FAIL $f"; head -5 "$tmp/said"; fi
 done
 for f in site/examples/*.cbl; do
   n=$(basename "$f" .cbl)
