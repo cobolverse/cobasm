@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from math import gcd
 
 __version__ = "0.1.0"
@@ -64,18 +65,122 @@ def open_quote(text):
     return q
 
 
-def read_source(text, free=False):
+class Line(int):
+    """A line number that knows the copybook it is in."""
+    file = None
+
+    @staticmethod
+    def of(n, file):
+        n = Line(n)
+        n.file = file
+        return n
+
+
+class Directives:
+    """>>IF, >>EVALUATE and >>DEFINE, and Micro Focus's $IF and $SET: which
+    lines of a source count."""
+
+    def __init__(self, defines=None):
+        self.vars = dict(defines or {})
+        self.stack = []  # [this branch counts, one has counted already, subject, outer counts]
+
+    @property
+    def on(self):
+        return all(x[0] for x in self.stack)
+
+    def value(self, text):
+        text = text.strip()
+        if text[:1] in "\"'" and text[-1:] == text[:1] and len(text) > 1:
+            return text[1:-1]
+        if re.fullmatch(r"[+-]?\d+", text):
+            return int(text)
+        return self.vars.get(text.upper())
+
+    def condition(self, text, n):
+        m = re.fullmatch(r"(\S+)\s+(?:IS\s+)?(NOT\s+)?(?:DEFINED|SET)", text, re.I)
+        if m:
+            return (m[1].upper() in self.vars) != bool(m[2])
+        m = re.fullmatch(r"(\S+)\s+(?:IS\s+)?(NOT\s+)?(<=|>=|<>|=|<|>|EQUAL(?:\s+TO)?|"
+                         r"GREATER(?:\s+THAN)?|LESS(?:\s+THAN)?)\s+(.+)", text, re.I)
+        if not m:
+            raise CobolError("cannot read the condition %r" % text, n)
+        a, b = self.value(m[1]), self.value(m[4])
+        op = {"E": "=", "G": ">", "L": "<"}.get(m[3][0].upper(), m[3])
+        if a is None or b is None or type(a) is not type(b):
+            yes = op == "<>"
+        else:
+            yes = {"=": a == b, "<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b, "<>": a != b}[op]
+        return yes != bool(m[2])
+
+    def line(self, text, n):
+        """Take a directive, without its >> or $."""
+        text = strip_inline_comment(text).strip().rstrip(".").strip()
+        word, _, rest = text.partition(" ")
+        word, rest = word.upper(), rest.strip()
+        if word == "IF":
+            yes = self.on and self.condition(rest, n)
+            self.stack.append([yes, yes, None])
+        elif word == "EVALUATE":
+            self.stack.append([False, not self.on, rest])
+        elif word in ("ELSE", "ELIF", "ELSE-IF", "WHEN"):
+            if not self.stack:
+                raise CobolError(">>%s without >>IF" % word, n)
+            top = self.stack[-1]
+            if word == "WHEN" and rest.upper() != "OTHER":
+                yes = self.value(top[2]) == self.value(rest) if top[2].upper() != "TRUE" else \
+                    self.condition(rest, n)
+            else:
+                yes = word in ("ELSE", "WHEN") or self.condition(rest, n)
+            top[0] = yes and not top[1]
+            top[1] = top[1] or yes
+        elif word in ("END-IF", "END-EVALUATE", "END"):
+            if not self.stack:
+                raise CobolError(">>%s without >>IF" % word, n)
+            self.stack.pop()
+        elif not self.on:
+            return None
+        elif word in ("DEFINE", "SET"):
+            m = re.match(r"(?:CONSTANT\s+)?(\S+)\s*(?:AS\s+)?(.*)", rest, re.I)
+            rest = re.sub(r"\(", " ", rest, 1).replace(")", "") if word == "SET" else rest
+            if word == "SET" and not re.match("CONSTANT", rest, re.I):
+                return None  # a compiler option of Micro Focus
+            name, what = m[1].upper(), re.sub(r"\s+OVERRIDE$", "", m[2], flags=re.I).strip()
+            if what.upper() == "OFF":
+                self.vars.pop(name, None)
+            elif what.upper() != "PARAMETER":
+                self.vars[name] = self.value(what.strip("()"))
+        elif word == "SOURCE":
+            return "FREE" in rest.upper().split()
+        return None  # LISTING, PAGE, TURN and so on change nothing here
+
+
+LISTING_WORDS = re.compile(r"\s*(EJECT|SKIP[123]|TITLE\s+(\"[^\"]*\"|'[^']*')|\*(CONTROL|CBL)\b.*)\s*\.?\s*$",
+                           re.I)
+
+
+def read_source(text, free=False, directives=None, file=None):
     lines = []  # (lineno, code)
     raw = text.split("\n")
+    d = directives or Directives()
+    depth = len(d.stack)
     if not free:
         for ln in raw[:5]:
             if ">>SOURCE" in ln.upper() and "FREE" in ln.upper():
                 free = True
     for n, line in enumerate(raw, 1):
+        if file:
+            n = Line.of(n, file)
         line = line.rstrip("\r").expandtabs(8)
+        s = line.strip()
+        if s.startswith(">>") or s.startswith("$") and (free or len(line) - len(line.lstrip()) in (0, 6, 7)):
+            now = d.line(s.lstrip(">$").strip(), n)
+            if now is not None:
+                free = now
+            continue
+        if not d.on:
+            continue
         if free:
-            s = line.strip()
-            if s.startswith(">>") or s.startswith("*>"):
+            if s.startswith("*>"):
                 continue
             lines.append((n, strip_inline_comment(line)))
             continue
@@ -87,7 +192,7 @@ def read_source(text, free=False):
             continue
         if ind in "dD":
             continue
-        if code.strip().startswith(">>"):
+        if LISTING_WORDS.match(line[6:72]):
             continue
         if ind == "-":
             if not lines:
@@ -108,6 +213,8 @@ def read_source(text, free=False):
         if ind != " ":
             raise CobolError("unknown indicator %r in column 7" % ind, n)
         lines.append((n, strip_inline_comment(code)))
+    if len(d.stack) > depth:
+        raise CobolError(">>IF without >>END-IF", len(raw))
     return lines
 
 
@@ -200,6 +307,183 @@ def tokenize(lines):
 
 
 # ---------------------------------------------------------------------------
+# COPY and REPLACE
+# ---------------------------------------------------------------------------
+
+class Library:
+    """Finds copybooks, and puts them in the place of COPY."""
+
+    def __init__(self, folders, free=False, directives=None):
+        self.folders = folders
+        self.free = free
+        self.directives = directives
+        self.open = []
+
+    def find(self, name, line):
+        names = [name + ext for ext in ("", ".cpy", ".CPY", ".cbl", ".CBL", ".cob", ".COB")]
+        names += [n.lower() for n in names]
+        for folder in self.folders:
+            for n in names:
+                path = os.path.join(folder, n)
+                if os.path.isfile(path):
+                    return path
+        raise CobolError("no copybook %s in %s (-I adds a folder)" % (
+            name, ", ".join(f or "." for f in self.folders)), line)
+
+    def read(self, path, line):
+        if path in self.open:
+            raise CobolError("%s copies itself" % path, line)
+        self.open.append(path)
+        with open(path, encoding="latin-1") as f:
+            toks = tokenize(read_source(f.read(), self.free, self.directives, path))
+        toks = self.expand(toks)
+        self.open.pop()
+        return toks
+
+    @staticmethod
+    def pseudo(toks, i):
+        """==text== at i, or one word, literal or name: (tokens, where it ends)"""
+        def fence(k):
+            return k + 1 < len(toks) and toks[k].is_("=") and toks[k + 1].is_("=") and \
+                not toks[k + 1].sp
+        if i >= len(toks):
+            raise CobolError("REPLACING ends too early", toks[-1].line)
+        if not fence(i):
+            j = i + 1
+            while j + 1 < len(toks) and toks[j].is_("OF", "IN"):
+                j += 2
+            return toks[i:j], j
+        j = i + 2
+        while not fence(j):
+            j += 1
+            if j >= len(toks):
+                raise CobolError("== without its other ==", toks[i].line)
+        return toks[i + 2:j], j + 2
+
+    def pairs(self, toks, i):
+        out = []
+        while i < len(toks) and not toks[i].is_("."):
+            part = None
+            if toks[i].is_("LEADING", "TRAILING"):
+                part = toks[i].val
+                i += 1
+            a, i = self.pseudo(toks, i)
+            if i >= len(toks) or not toks[i].is_("BY"):
+                raise CobolError("REPLACING needs BY", toks[min(i, len(toks) - 1)].line)
+            b, i = self.pseudo(toks, i + 1)
+            if not a:
+                raise CobolError("REPLACING nothing", toks[min(i, len(toks) - 1)].line)
+            out.append((part, a, b))
+        return out, i + 1
+
+    @staticmethod
+    def replace(toks, pairs):
+        """The tokens with the pairs replaced, read again: a replacement can be
+        a piece of a word."""
+        if not pairs:
+            return toks
+        def key(t):
+            return t.val if t.kind != "pic" else t.raw.upper()
+        out = []
+        i = 0
+        while i < len(toks):
+            for part, a, b in pairs:
+                if part:
+                    word, new = a[0].raw.upper(), b[0].raw if b else ""
+                    t = toks[i]
+                    if t.kind != "word" or len(t.raw) < len(word):
+                        continue
+                    if part == "LEADING" and t.raw.upper().startswith(word):
+                        out.append((new + t.raw[len(word):], t.sp, t.line))
+                    elif part == "TRAILING" and t.raw.upper().endswith(word):
+                        out.append((t.raw[:len(t.raw) - len(word)] + new, t.sp, t.line))
+                    else:
+                        continue
+                    i += 1
+                    break
+                if [key(t) for t in toks[i:i + len(a)]] == [key(t) for t in a]:
+                    for k, t in enumerate(b):
+                        out.append((t.raw, t.sp if k else toks[i].sp, toks[i].line))
+                    i += len(a)
+                    if not b and i < len(toks):
+                        out.append(("", True, toks[i - 1].line))
+                    break
+            else:
+                out.append((toks[i].raw, toks[i].sp, toks[i].line))
+                i += 1
+        lines = []
+        for raw, sp, line in out:
+            if lines and lines[-1][0] is line:
+                lines[-1][1].append((" " if sp else "") + raw)
+            else:
+                lines.append((line, [(" " if sp else "") + raw]))
+        return tokenize([(n, "".join(x) + " ") for n, x in lines])
+
+    def expand(self, toks):
+        if not any(t.is_("COPY", "REPLACE") for t in toks):
+            return toks
+        out = []
+        start = 0  # of the tokens a REPLACE counts for
+        active = []
+        i = 0
+        while i < len(toks):
+            t = toks[i]
+            if t.is_("COPY"):
+                name = toks[i + 1]
+                i += 2
+                text = name.val.decode("latin-1") if name.kind == "str" else name.raw
+                if i < len(toks) and toks[i].is_("OF", "IN"):
+                    lib = toks[i + 1]
+                    where = lib.val.decode("latin-1") if lib.kind == "str" else lib.raw
+                    i += 2
+                    if any(os.path.isdir(os.path.join(f, where)) for f in self.folders):
+                        text = os.path.join(where, text)
+                if i < len(toks) and toks[i].is_("SUPPRESS"):
+                    i += 1
+                pairs = []
+                if i < len(toks) and toks[i].is_("REPLACING"):
+                    pairs, i = self.pairs(toks, i + 1)
+                elif i < len(toks) and toks[i].is_("."):
+                    i += 1
+                else:
+                    raise CobolError("COPY %s needs a full stop" % text, t.line)
+                out += self.replace(self.read(self.find(text, t.line), t.line), pairs)
+            elif t.is_("REPLACE"):
+                out[start:] = self.replace(out[start:], active)
+                start = len(out)
+                if toks[i + 1].is_("OFF"):
+                    active, i = [], i + 3
+                else:
+                    active, i = self.pairs(toks, i + 1)
+            else:
+                out.append(t)
+                i += 1
+        out[start:] = self.replace(out[start:], active)
+        return out
+
+
+def programs(toks):
+    """The tokens of each program: programs that follow each other or are
+    contained in one another, in the order they begin."""
+    out = []
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t.is_("IDENTIFICATION", "ID") and i + 1 < len(toks) and toks[i + 1].is_("DIVISION"):
+            out.append([])
+        elif t.is_("END") and i + 1 < len(toks) and toks[i + 1].is_("PROGRAM"):
+            i += 3
+            if i < len(toks) and toks[i].is_("."):
+                i += 1
+            continue
+        if not out:
+            out.append([])
+        out[-1].append(t)
+        i += 1
+    return out or [[]]
+
+
+# ---------------------------------------------------------------------------
 # data items
 # ---------------------------------------------------------------------------
 
@@ -247,6 +531,10 @@ class Item:
         self.sign_sep = False
         self.just = False
         self.blank_zero = False
+        self.link = False  # a record at an address that comes from elsewhere
+        self.ptr = None  # where that address is kept
+        self.template = None  # LOCAL-STORAGE: where its first contents are
+        self.room = 0  # the size of a record and of those that redefine it
         self.edit = None  # expanded PICTURE of an edited item
         self.key = None  # [(ascending, name)] of a table
         self.indexes = []
@@ -495,7 +783,8 @@ STMT_END = {
     "END-IF", "END-PERFORM", "END-EVALUATE", "ELSE", "WHEN", "END-CALL",
     "END-ADD", "END-SUBTRACT", "END-MULTIPLY", "END-DIVIDE", "END-COMPUTE",
     "END-DISPLAY", "END-STRING", "END-UNSTRING", "END-SEARCH", "END-ACCEPT",
-    "NOT", "ON", "SIZE", "AT", "OVERFLOW",  # these begin a phrase, never a statement
+    "END-READ", "END-WRITE", "END-REWRITE", "END-DELETE", "END-START", "END-RETURN", "END",
+    "NOT", "ON", "SIZE", "AT", "OVERFLOW", "INVALID", "EXCEPTION",  # these begin a phrase, never a statement
 }
 RELOPS = {"=", "<", ">", "<=", ">=", "<>"}
 KEYWORDS_NOT_NAMES = VERBS | STMT_END | {
@@ -508,8 +797,424 @@ KEYWORDS_NOT_NAMES = VERBS | STMT_END | {
 }
 
 
-class Parser:
-    def __init__(self, toks):
+class File:
+    """A SELECT and its FD"""
+    def __init__(self, name, line):
+        self.name = name
+        self.line = line
+        self.org = "seq"  # seq, line, rel or sort
+        self.access = "SEQUENTIAL"
+        self.optional = False
+        self.assign = None  # ('lit', bytes), or where the parser finds the name
+        self.status = None
+        self.relkey = None
+        self.varying = None  # RECORD VARYING ... DEPENDING ON
+        self.is_varying = False
+        self.records = []
+        self.handler = None  # the section of its USE AFTER ERROR
+        self.label = None
+
+    @property
+    def variable(self):
+        """Records of different lengths carry their length in the file."""
+        return self.org == "seq" and (self.is_varying or len(set(r.size for r in self.records)) > 1)
+
+
+class FileParser:
+    """The part of the parser that knows files."""
+
+    SELECT_WORDS = ("ASSIGN", "ORGANIZATION", "ORGANISATION", "ACCESS", "FILE", "STATUS", "RELATIVE",
+                    "RECORD", "ALTERNATE", "LINE", "SEQUENTIAL", "INDEXED", "LOCK", "SHARING", "RESERVE",
+                    "PADDING", ".")
+
+    def parse_select(self):
+        optional = bool(self.accept("OPTIONAL"))
+        tok = self.next()
+        f = File(tok.val, tok.line)
+        f.optional = optional
+        while not self.at("."):
+            t = self.next()
+            if t.kind == "eof":
+                raise CobolError("SELECT without a full stop", tok.line)
+            if t.is_("ASSIGN"):
+                self.accept("TO", "USING")
+                while self.at("DISK", "EXTERNAL", "DYNAMIC", "FILE", "PRINTER") and \
+                        not self.peek(1).is_(*self.SELECT_WORDS):
+                    self.next()
+                a = self.peek()
+                if a.kind == "str":
+                    f.assign = ("lit", self.next().val)
+                else:
+                    f.assign = ("at", self.i)
+                    while not self.at(*self.SELECT_WORDS):
+                        self.next()
+            elif t.is_("ORGANIZATION", "ORGANISATION", "LINE", "SEQUENTIAL", "INDEXED"):
+                if t.val.startswith("ORGANI"):
+                    self.accept("IS")
+                    t = self.next()
+                if t.is_("RECORD", "BINARY"):
+                    t = self.next()
+                if t.is_("LINE"):
+                    self.accept("SEQUENTIAL")
+                    f.org = "line"
+                elif t.is_("RELATIVE"):
+                    f.org = "rel"
+                elif not t.is_("SEQUENTIAL"):
+                    raise CobolError("ORGANIZATION %s is not supported" % t.raw, t.line)
+            elif t.is_("ACCESS"):
+                self.accept("MODE")
+                self.accept("IS")
+                f.access = self.expect("SEQUENTIAL", "RANDOM", "DYNAMIC").val
+            elif t.is_("FILE", "STATUS"):
+                if t.is_("FILE"):
+                    self.expect("STATUS")
+                self.accept("IS")
+                f.status = ("at", self.i)
+                self.skip_name()
+            elif t.is_("RELATIVE"):
+                self.accept("KEY")
+                self.accept("IS")
+                if self.at(*self.SELECT_WORDS):
+                    f.org = "rel"
+                    continue
+                f.relkey = ("at", self.i)
+                self.skip_name()
+            elif t.is_("RECORD") and self.at("DELIMITER"):
+                while not self.at(*self.SELECT_WORDS):
+                    self.next()
+            elif t.is_("RECORD", "ALTERNATE"):
+                raise CobolError("indexed files are not supported", t.line)
+            elif t.is_("LOCK", "SHARING", "RESERVE", "PADDING"):
+                while not self.at(*self.SELECT_WORDS):
+                    self.next()
+            else:
+                raise CobolError("unexpected %r in a SELECT" % t.raw, t.line)
+        if f.assign is None:
+            f.assign = ("lit", f.name.encode())
+        self.files[f.name] = f
+
+    def skip_name(self):
+        self.next()
+        while self.accept("OF", "IN"):
+            self.next()
+
+    def resolve_files(self):
+        """The names in a SELECT stand before the data they name."""
+        keep = self.i
+
+        def ref(x):
+            self.i = x[1]
+            return self.identifier()[1]
+        for f in self.files.values():
+            if f.org != "sort" and not f.records:
+                raise CobolError("%s has no FD" % f.name, f.line)
+            if f.assign[0] == "at":
+                tok = self.t[f.assign[1]]
+                if tok.is_("KEYBOARD"):
+                    f.assign = ("lit", b"/dev/stdin")
+                elif tok.is_("DISPLAY"):
+                    f.assign = ("lit", b"/dev/stdout")
+                elif tok.val in self.names:
+                    f.assign = ("ref", ref(f.assign))
+                else:
+                    f.assign = ("lit", tok.raw.encode())
+            for what in ("status", "relkey", "varying"):
+                if getattr(f, what):
+                    setattr(f, what, ref(getattr(f, what)))
+        self.i = keep
+
+    def parse_fd(self):
+        sort = self.next().val == "SD"
+        tok = self.next()
+        f = self.files.get(tok.val)
+        if f is None:
+            raise CobolError("%s has no SELECT" % tok.raw, tok.line)
+        if sort:
+            f.org = "sort"
+        while not self.accept("."):
+            if self.at("LINAGE", "REPORT", "REPORTS", "EXTERNAL", "GLOBAL", "CODE-SET"):
+                raise self.err("%s is not supported in an FD" % self.peek().raw)
+            if self.accept("RECORD"):
+                self.accept("IS")
+                if self.accept("VARYING"):
+                    f.is_varying = True
+                elif self.peek(1).is_("TO") or self.at("CONTAINS") and self.peek(2).is_("TO"):
+                    f.is_varying = True
+            elif self.accept("DEPENDING"):
+                self.accept("ON")
+                f.varying = ("at", self.i)
+                self.skip_name()
+            elif self.next().kind == "eof":
+                raise CobolError("FD without a full stop", tok.line)
+        return f
+
+    def file(self):
+        tok = self.next()
+        f = self.files.get(tok.val)
+        if f is None:
+            raise CobolError("%s is not a file" % tok.raw, tok.line)
+        return f
+
+    def record_name(self):
+        ref = self.identifier()
+        it = ref[1]["item"] if ref[0] == "ref" else None
+        for f in self.files.values():
+            if it in f.records:
+                return f, ref[1]
+        raise self.err("%s is not the record of a file" % self.t[self.i - 1].raw)
+
+    def io(self, op, f, w=(), **more):
+        w = list(w) + [x for x in (f.status, ) if x]
+        return dict(op="io", what=op, file=f, w=w, **more)
+
+    def file_phrases(self, st, end):
+        """AT END, INVALID KEY and their NOT"""
+        while True:
+            save = self.i
+            neg = bool(self.accept("NOT"))
+            self.accept("AT")
+            key = "end"
+            if self.accept("END"):
+                pass
+            elif self.accept("INVALID"):
+                self.accept("KEY")
+                key = "invalid"
+            elif self.at("END-OF-PAGE", "EOP"):
+                raise self.err("END-OF-PAGE is not supported")
+            else:
+                self.i = save
+                break
+            body = self.statements({"NOT", "INVALID", "AT", "END"})
+            if neg:
+                st["good"] = st.get("good", []) + body
+            else:
+                st[key] = body
+        self.accept(end)
+        return st
+
+    def st_OPEN(self):
+        body = []
+        mode = None
+        while True:
+            if self.at("INPUT", "OUTPUT", "I-O", "EXTEND"):
+                mode = self.next().val
+            elif self.peek().kind == "word" and self.peek().val in self.files and mode:
+                f = self.file()
+                body.append(self.io("open", f, mode=mode))
+                if self.accept("WITH"):
+                    self.accept("NO")
+                    self.expect("LOCK", "REWIND")
+                self.accept("REVERSED")
+            elif self.accept("SHARING"):
+                self.accept("WITH")
+                self.accept("ALL", "NO", "READ")
+                self.accept("OTHER", "ONLY")
+            else:
+                break
+        if not body:
+            raise self.err("OPEN of what?")
+        return {"op": "block", "body": body}
+
+    def st_CLOSE(self):
+        body = []
+        while self.peek().kind == "word" and self.peek().val in self.files:
+            body.append(self.io("close", self.file()))
+            self.accept("REEL", "UNIT")
+            if self.accept("WITH"):
+                self.accept("NO")
+                self.expect("LOCK", "REWIND")
+        if not body:
+            raise self.err("CLOSE of what?")
+        return {"op": "block", "body": body}
+
+    def st_READ(self):
+        f = self.file()
+        if f.org == "sort":
+            raise self.err("READ of a sort file")
+        step = self.accept("NEXT", "PREVIOUS")
+        self.accept("RECORD")
+        w = [self.whole(f)]
+        if f.varying:
+            w.append(f.varying)
+        if f.relkey:
+            w.append(f.relkey)
+        st = self.io("read", f, w, step=step.val if step else None)
+        if self.accept("INTO"):
+            into = self.target_list()[0]
+            st["good"] = [{"op": "move", "src": ("ref", self.whole(f)), "dst": [into],
+                           "line": self.line()}]
+        while self.accept("WITH", "KEEP", "NO", "LOCK", "IGNORE"):
+            pass
+        if self.accept("KEY"):
+            self.accept("IS")
+            self.identifier()
+        if step and step.val == "PREVIOUS" and f.org != "rel":
+            raise self.err("READ PREVIOUS needs a relative file")
+        return self.file_phrases(st, "END-READ")
+
+    @staticmethod
+    def whole(f):
+        return {"item": f.records[0], "subs": [], "rs": None, "rl": None, "line": f.line}
+
+    def st_WRITE(self, op="write"):
+        f, rec = self.record_name()
+        if f.org == "sort":
+            raise self.err("a sort file takes RELEASE")
+        body = []
+        if self.accept("FROM"):
+            body.append({"op": "move", "src": self.operand(), "dst": [rec], "line": self.line()})
+        st = self.io(op, f, [f.relkey] if f.relkey and op == "write" else (), rec=rec)
+        if op == "write" and self.at("BEFORE", "AFTER"):
+            if f.org == "rel" or f.variable:
+                raise self.err("ADVANCING needs a file of lines")
+            st["adv"] = self.next().val
+            self.accept("ADVANCING")
+            if self.accept("PAGE"):
+                st["lines"] = "PAGE"
+            else:
+                st["lines"] = self.expr()
+                self.accept("LINE", "LINES")
+        body.append(self.file_phrases(st, "END-" + op.upper()))
+        return {"op": "block", "body": body}
+
+    def st_REWRITE(self):
+        st = self.st_WRITE("rewrite")
+        f = st["body"][-1]["file"]
+        if f.org == "line" or f.variable:
+            raise self.err("REWRITE needs records of one length")
+        return st
+
+    def st_DELETE(self):
+        f = self.file()
+        if f.org != "rel":
+            raise self.err("DELETE needs a relative file")
+        self.accept("RECORD")
+        return self.file_phrases(self.io("delete", f), "END-DELETE")
+
+    def st_START(self):
+        f = self.file()
+        if f.org != "rel" or not f.relkey:
+            raise self.err("START needs a relative file with a RELATIVE KEY")
+        op = "="
+        key = ("ref", f.relkey)
+        if self.accept("KEY"):
+            self.accept("IS")
+            op = self.relop()
+            key = self.identifier()
+        return self.file_phrases(self.io("start", f, rel=op, key=key), "END-START")
+
+    def st_USE(self):
+        """USE AFTER ERROR PROCEDURE ON file: what happens when nothing else is said"""
+        self.accept("GLOBAL")
+        self.expect("AFTER")
+        self.accept("STANDARD")
+        self.expect("ERROR", "EXCEPTION")
+        self.accept("PROCEDURE")
+        self.accept("ON")
+        while not self.at("."):
+            if self.at("INPUT", "OUTPUT", "I-O", "EXTEND"):
+                self.use[self.next().val] = self.section
+            else:
+                self.file().handler = self.section
+        return {"op": "nop"}
+
+
+class SortParser:
+    def sort_order(self, home):
+        """[ON] ASCENDING/DESCENDING [KEY] names..."""
+        keys = []
+        while True:
+            self.accept("ON")
+            if not self.at("ASCENDING", "DESCENDING"):
+                break
+            up = self.next().val == "ASCENDING"
+            self.accept("KEY")
+            self.accept("IS")
+            some = False
+            while self.peek().kind == "word" and self.peek().val in self.names:
+                tok = self.next()
+                quals = []
+                while self.accept("OF", "IN"):
+                    quals.append(self.next().val)
+                keys.append((up, self.lookup(tok.val, quals, tok.line)))
+                some = True
+            if not some:
+                keys.append((up, home))
+        while self.at("WITH", "DUPLICATES", "IN", "ORDER", "COLLATING"):
+            if self.at("COLLATING"):
+                raise self.err("COLLATING SEQUENCE is not supported")
+            self.next()
+        return keys
+
+    def st_SORT(self):
+        tok = self.next()
+        f = self.files.get(tok.val)
+        if f is None:
+            self.i -= 1
+            quals = []
+            self.next()
+            while self.accept("OF", "IN"):
+                quals.append(self.next().val)
+            it = self.lookup(tok.val, quals, tok.line)
+            if not it.occurs:
+                raise CobolError("SORT of %s, which has no OCCURS" % tok.raw, tok.line)
+            subs = self.paren_list() if self.at("(") else []
+            keys = self.sort_order(it)
+            if not keys:
+                keys = [(up, self.lookup(n, [it.name], tok.line) if n != it.name else it)
+                        for up, n in it.key or []] or [(True, it)]
+            ref = {"item": it, "subs": subs, "rs": None, "rl": None, "line": tok.line}
+            return {"op": "sort_table", "table": ref, "keys": keys, "w": [ref]}
+        if f.org != "sort":
+            raise CobolError("SORT of %s, which has no SD" % tok.raw, tok.line)
+        st = {"op": "sort_file", "file": f, "keys": self.sort_order(None), "using": [], "giving": [],
+              "input": None, "output": None, "w": [self.whole(f)]}
+        if not st["keys"]:
+            raise CobolError("SORT needs a KEY", tok.line)
+        for _ in range(2):
+            if self.accept("USING"):
+                while self.peek().val in self.files:
+                    st["using"].append(self.file())
+            elif self.accept("GIVING"):
+                while self.peek().val in self.files:
+                    st["giving"].append(self.file())
+            elif self.at("INPUT", "OUTPUT"):
+                which = self.next().val.lower()
+                self.expect("PROCEDURE")
+                self.accept("IS")
+                a = b = self.para_name()
+                if self.accept("THRU", "THROUGH"):
+                    b = self.para_name()
+                st[which] = (a, b)
+        st["w"] += [self.whole(g) for g in st["using"] + st["giving"]]
+        for g in st["using"] + st["giving"]:
+            if g.status:
+                st["w"].append(g.status)
+        st["targets"] = [x for x in (st["input"], st["output"]) if x]
+        if not (st["using"] or st["input"]) or not (st["giving"] or st["output"]):
+            raise CobolError("SORT needs USING or INPUT PROCEDURE, and GIVING or OUTPUT PROCEDURE",
+                             tok.line)
+        return st
+
+    def st_RELEASE(self):
+        f, rec = self.record_name()
+        body = []
+        if self.accept("FROM"):
+            body.append({"op": "move", "src": self.operand(), "dst": [rec], "line": self.line()})
+        return {"op": "block", "body": body + [{"op": "release", "file": f, "line": self.line()}]}
+
+    def st_RETURN(self):
+        f = self.file()
+        self.accept("RECORD")
+        st = {"op": "return", "file": f, "w": [self.whole(f)]}
+        if self.accept("INTO"):
+            st["good"] = [{"op": "move", "src": ("ref", self.whole(f)),
+                           "dst": [self.target_list()[0]], "line": self.line()}]
+        return self.file_phrases(st, "END-RETURN")
+
+
+class Parser(FileParser, SortParser):
+    def __init__(self, toks, main=None, programs=()):
         self.t = toks
         self.i = 0
         self.items = []  # every item, in order
@@ -525,6 +1230,15 @@ class Parser:
         self.classes = {}  # SPECIAL-NAMES CLASS name -> set of byte values
         self.mnemonics = {}  # SPECIAL-NAMES device names
         self.next_sentence = False
+        self.main = main  # the first program, when this isn't it
+        self.programs = programs  # the names of all programs
+        self.shared = main.shared if main else {}  # RETURN-CODE belongs to all
+        self.recursive = self.initial = False
+        self.using = []  # [(mode, item)]
+        self.returning = None
+        self.files = {}
+        self.use = {}  # INPUT, OUTPUT... -> the section of a USE
+        self.first = 0  # the paragraph it begins with, after the DECLARATIVES
         self.uses_goto = False  # GO TO or PERFORM THRU: paragraphs are laid out in a line
 
     # --- token helpers
@@ -567,7 +1281,12 @@ class Parser:
         while not self.at("ENVIRONMENT", "DATA", "PROCEDURE") and self.peek().kind != "eof":
             if self.accept("PROGRAM-ID"):
                 self.accept(".")
-                self.program_id = self.next().val
+                tok = self.next()
+                self.program_id = tok.val.decode("latin-1").upper() if tok.kind == "str" else tok.val
+                while not self.at(".") and self.peek().kind != "eof":
+                    self.recursive |= self.at("RECURSIVE")
+                    self.initial |= self.at("INITIAL")
+                    self.next()
             else:
                 self.next()
         if self.accept("ENVIRONMENT"):
@@ -575,7 +1294,9 @@ class Parser:
             while not self.at("DATA", "PROCEDURE") and self.peek().kind != "eof":
                 if self.accept("CLASS"):
                     self.class_name()
-                elif self.at("CURRENCY", "DECIMAL-POINT", "ALPHABET", "SELECT", "SYMBOLIC") and \
+                elif self.accept("SELECT"):
+                    self.parse_select()
+                elif self.at("CURRENCY", "DECIMAL-POINT", "ALPHABET", "SYMBOLIC") and \
                         self.peek(1).kind == "word" and self.peek(1).val != ".":
                     raise self.err("%s is not supported" % self.peek().val)
                 elif self.at("CONSOLE", "SYSOUT", "SYSERR", "STDERR", "SYSIN") and \
@@ -591,10 +1312,36 @@ class Parser:
             self.parse_data()
         self.expect("PROCEDURE")
         self.expect("DIVISION")
-        if self.at("USING", "RETURNING"):
-            raise self.err("PROCEDURE DIVISION USING/RETURNING is not supported")
+        self.resolve_files()
+        self.parameters()
         self.expect(".")
         self.parse_procedure()
+        for _, stmts, _, _ in self.paras:
+            for st in walk_statements(stmts or []):
+                if st["op"] == "io":
+                    mode = st.get("mode") or ("INPUT" if st["what"] in ("read", "start") else "OUTPUT")
+                    st["handler"] = st["file"].handler or self.use.get(mode)
+
+    def parameters(self):
+        """PROCEDURE DIVISION USING ... RETURNING ..."""
+        if self.main is None and self.at("USING", "RETURNING"):
+            raise self.err("the first program has nothing to be called with")
+        if self.accept("USING"):
+            mode = "ref"
+            while not self.at(".", "RETURNING"):
+                if self.accept("BY"):
+                    mode = "val" if self.expect("VALUE", "REFERENCE").val == "VALUE" else "ref"
+                self.accept("OPTIONAL")
+                self.using.append((mode, self.parameter()))
+        if self.accept("RETURNING", "GIVING"):
+            self.returning = self.parameter()
+
+    def parameter(self):
+        tok = self.next()
+        it = self.lookup(tok.val, [], tok.line)
+        if not it.link or it.parent is not None or it.template is not None:
+            raise CobolError("%s is not a record in the LINKAGE SECTION" % tok.raw, tok.line)
+        return it
 
     def class_name(self):
         name = self.next().val
@@ -614,12 +1361,18 @@ class Parser:
 
     def parse_data(self):
         stack = []
+        section = "WORKING-STORAGE"
         while self.peek().kind != "eof" and not self.at("PROCEDURE"):
-            if self.accept("WORKING-STORAGE", "LOCAL-STORAGE"):
+            if self.at("WORKING-STORAGE", "LOCAL-STORAGE", "LINKAGE", "FILE"):
+                section = self.next().val
                 self.expect("SECTION")
                 self.expect(".")
+                fd = None
                 continue
-            if self.at("FILE", "LINKAGE", "SCREEN", "REPORT"):
+            if section == "FILE" and self.at("FD", "SD"):
+                fd = self.parse_fd()
+                continue
+            if self.at("SCREEN", "REPORT"):
                 raise self.err("%s SECTION is not supported" % self.peek().val)
             tok = self.next()
             if tok.kind != "num":
@@ -645,6 +1398,15 @@ class Parser:
             if level in (1, 77):
                 stack = [it]
                 self.records.append(it)
+                it.link = section == "LINKAGE" or section == "LOCAL-STORAGE" and self.main is not None
+                if section == "LOCAL-STORAGE" and it.link:
+                    it.template = 0
+                if section == "FILE":
+                    if fd is None:
+                        raise CobolError("a record before the FD", tok.line)
+                    if fd.records:
+                        it.redefines = fd.records[0]
+                    fd.records.append(it)
             else:
                 while stack and stack[-1].level >= level:
                     stack.pop()
@@ -682,8 +1444,12 @@ class Parser:
             return ("num", int(tok.val))
         if tok.kind == "word" and tok.val in FIGURATIVE:
             return ("fig", FIGURATIVE[tok.val])
+        if tok.is_("NULL", "NULLS"):
+            return ("num", 0)
         if tok.is_("ALL"):
             nxt = self.next()
+            if nxt.kind == "word" and nxt.val in FIGURATIVE:
+                return ("fig", FIGURATIVE[nxt.val])
             if nxt.kind != "str":
                 raise CobolError("ALL needs a literal", nxt.line)
             return ("all", nxt.val)
@@ -819,6 +1585,9 @@ class Parser:
             it.usage = "COMP"
         elif v == "INDEX":
             it.usage = "INDEX"
+        elif v == "POINTER":
+            it.usage = "BINARY-DOUBLE"
+            it.signed = False
         else:
             raise CobolError(
                 "USAGE %s is not supported" % v,
@@ -826,6 +1595,9 @@ class Parser:
 
     # --- procedure division
     def parse_procedure(self):
+        declaring = bool(self.accept("DECLARATIVES"))
+        if declaring:
+            self.expect(".")
         # paragraph names first, so PERFORM can tell them from statements
         prev = "."
         where = None
@@ -844,6 +1616,13 @@ class Parser:
         cur = None
         while self.peek().kind != "eof":
             tok = self.peek()
+            if declaring and tok.is_("END") and self.peek(1).is_("DECLARATIVES"):
+                self.i += 2
+                self.expect(".")
+                declaring = False
+                self.first = len(self.paras)
+                section = self.section = cur = None
+                continue
             if tok.kind == "word" and tok.val in self.para_names and \
                     (self.peek(1).is_(".") or self.peek(1).is_("SECTION")):
                 self.next()
@@ -859,7 +1638,7 @@ class Parser:
                 continue
             if cur is None:
                 name = "(main)" if not any(x[0] == "(main)" for x in self.paras) else \
-                    "(main) OF " + section
+                    "(main) OF %s" % (section or "the program")
                 cur = [name, [], tok.line, section]
                 self.paras.append(cur)
             self.next_sentence = False
@@ -993,7 +1772,12 @@ class Parser:
 
     def special(self, name):
         """RETURN-CODE and TALLY exist once something names them."""
+        if name in self.shared:
+            self.names[name] = [self.shared[name]]
+            return
         it = Item(77, name, self.line())
+        if name == "RETURN-CODE":
+            self.shared[name] = it
         it.usage = "BINARY-LONG"
         it.value = ("num", 0)
         if name == "TALLY":
@@ -1003,12 +1787,23 @@ class Parser:
         self.records.append(it)
 
     FUNCTIONS = {"LENGTH", "MOD", "REM", "MAX", "MIN", "ABS", "UPPER-CASE", "LOWER-CASE",
-                 "REVERSE", "INTEGER", "INTEGER-PART", "ORD", "SUM"}
+                 "REVERSE", "INTEGER", "INTEGER-PART", "ORD", "SUM", "TRIM", "CHAR", "NUMVAL",
+                 "CURRENT-DATE", "WHEN-COMPILED"}
 
     def function(self):
         tok = self.next()
         if tok.val not in self.FUNCTIONS:
             raise CobolError("FUNCTION %s is not supported" % tok.raw, tok.line)
+        if tok.val == "CURRENT-DATE":
+            return ("func", tok.val, [])
+        if tok.val == "WHEN-COMPILED":
+            return ("str", time.strftime("%Y%m%d%H%M%S00+0000", time.gmtime()).encode())
+        if tok.val == "TRIM":
+            self.expect("(")
+            x = self.operand()
+            side = self.accept("LEADING", "TRAILING")
+            self.expect(")")
+            return ("func", "TRIM-" + side.val if side else "TRIM", [x])
         self.expect("(")
         args = self.subscripts()
         need = {"MOD": 2, "REM": 2, "MAX": 0, "MIN": 0, "SUM": 0}.get(tok.val, 1)
@@ -1057,7 +1852,7 @@ class Parser:
         """A literal, figurative constant or identifier (no arithmetic)."""
         tok = self.peek()
         if tok.kind in ("str", "num") or (tok.kind == "word" and
-                                           (tok.val in FIGURATIVE or tok.val == "ALL")):
+                                           (tok.val in FIGURATIVE or tok.val in ("ALL", "NULL", "NULLS"))):
             return self.literal()
         return self.identifier()
 
@@ -1567,7 +2362,7 @@ class Parser:
         if self.accept("PERFORM"):
             return {"op": "exit_perform", "cycle": bool(self.accept("CYCLE"))}
         if self.accept("PROGRAM"):
-            return {"op": "nop"}  # a main program goes on
+            return {"op": "goback" if self.main else "nop"}  # a main program goes on
         if self.accept("SECTION"):
             return {"op": "exit_section"}
         return {"op": "nop"}
@@ -1576,6 +2371,12 @@ class Parser:
         return {"op": "nop"}
 
     def st_STOP(self):
+        if self.peek().kind in ("str", "num"):
+            # say it and wait for Enter
+            line = self.line()
+            return {"op": "block", "body": [
+                {"op": "display", "items": [self.display_operand()], "nl": True, "fd": 1, "line": line},
+                {"op": "wait", "line": line}]}
         self.expect("RUN")
         st = {"op": "stop"}
         self.accept("WITH")
@@ -1590,7 +2391,17 @@ class Parser:
         return st
 
     def st_GOBACK(self):
-        return {"op": "stop"}
+        if self.at("RETURNING", "GIVING"):
+            raise self.err("GOBACK RETURNING is not supported")
+        return {"op": "goback" if self.main else "stop"}
+
+    def st_CANCEL(self):
+        names = []
+        while self.peek().kind == "str":
+            names.append(self.next().val.decode("latin-1").upper())
+        if not names:
+            raise self.err("CANCEL needs the name of a program as a literal")
+        return {"op": "cancel", "names": names}
 
     def st_GO(self):
         self.accept("TO")
@@ -1727,10 +2538,14 @@ class Parser:
                 "over": atend, "whens": whens, "w": [ix] + ([also] if also else [])}
 
     def st_CALL(self):
-        tok = self.next()
-        if tok.kind != "str":
-            raise CobolError("CALL needs a literal program name", tok.line)
-        name = tok.val.decode("latin-1")
+        tok = self.peek()
+        if tok.kind == "str":
+            self.next()
+            name = tok.val.decode("latin-1")
+        elif self.is_data_name(tok):
+            name = self.identifier()
+        else:
+            raise CobolError("CALL needs the name of a program", tok.line)
         args = []
         mode = "ref"
         if self.accept("USING"):
@@ -1740,6 +2555,9 @@ class Parser:
                     mode = {"VALUE": "val", "REFERENCE": "ref", "CONTENT": "content"}[m]
                     continue
                 tok = self.peek()
+                if self.accept("OMITTED"):
+                    args.append(("ref", None))
+                    continue
                 if tok.kind in ("str", "num") or (tok.kind == "word" and
                                                    (self.is_data_name(tok) or tok.val in FIGURATIVE)):
                     args.append((mode, self.operand()))
@@ -1748,9 +2566,21 @@ class Parser:
         ret = None
         if self.accept("RETURNING", "GIVING"):
             ret = self.target_list()[0]
-        if self.at("ON", "EXCEPTION", "OVERFLOW"):
-            raise self.err("CALL ... ON EXCEPTION is not supported")
+        word = "EXCEPTION"
+        if self.at("OVERFLOW") or self.peek(1).is_("OVERFLOW"):
+            word = "OVERFLOW"
+        yes, no = self.phrases("ON", word)
         self.accept("END-CALL")
+        if not isinstance(name, str) or name.upper() in self.programs or \
+                name not in SYSCALLS and yes is not None:
+            w = [a[1] for mode, a in args if mode == "ref" and a and a[0] == "ref"]
+            return {"op": "invoke", "name": ("str", name.encode()) if isinstance(name, str) else name,
+                    "args": args, "ret": ret, "except": yes, "noexcept": no,
+                    "w": w + ([ret] if ret else [])}
+        if yes is not None or no is not None:
+            raise CobolError("a system call has no ON EXCEPTION", tok.line)
+        if any(a is None for _, a in args):
+            raise CobolError("a system call takes no OMITTED", tok.line)
         return {"op": "call", "name": name, "args": args, "ret": ret}
 
     def st_DISPLAY(self):
@@ -1778,7 +2608,32 @@ class Parser:
         return {"op": "display", "items": items, "nl": nl,
                 "fd": 2 if upon in ("SYSERR", "STDERR") else 1}
 
+    def pointer_target(self):
+        """ADDRESS OF record, or a pointer: ('of', ref), ('pointer', ref) or None"""
+        if self.accept("ADDRESS"):
+            self.accept("OF")
+            return "of", self.identifier()[1]
+        if self.accept("NULL", "NULLS"):
+            return "null", None
+        return "pointer", self.identifier()[1]
+
     def st_SET(self):
+        tgt = []
+        save = self.i
+        depth = 0
+        while self.at("ADDRESS") or self.peek().kind == "word" and self.is_data_name(self.peek()):
+            tgt.append(self.pointer_target())
+            depth += tgt[-1][0] == "of"
+        if self.accept("TO") and (depth or self.at("ADDRESS", "NULL", "NULLS")):
+            src = self.pointer_target()
+            for kind, ref in tgt + [src]:
+                if kind == "of" and (kind, ref) != src and not ref["item"].link:
+                    raise self.err("SET ADDRESS OF needs a record in the LINKAGE SECTION")
+                if kind == "pointer" and (ref["item"].kind, ref["item"].usage) != (None, "BINARY-DOUBLE"):
+                    raise self.err("%s is not a pointer" % ref["item"].name)
+            return {"op": "set_pointer", "to": tgt, "src": src,
+                    "w": [ref for kind, ref in tgt if kind == "pointer"]}
+        self.i = save
         tgt = []
         while self.peek().kind == "word" and self.is_data_name(self.peek()):
             tgt.append(self.identifier())
@@ -1984,7 +2839,8 @@ def refs_in(x):
             yield from refs_in(v)
 
 
-NESTED = ("then", "else", "body", "over", "nover", "szerr", "nszerr")
+NESTED = ("then", "else", "body", "over", "nover", "szerr", "nszerr", "good", "end", "invalid",
+          "except", "noexcept")
 
 
 def find_raw(parser):
@@ -2005,6 +2861,14 @@ def find_raw(parser):
             tree(it.redefines)
         if it.children and it.value is not None:
             tree(it)
+    for it in parser.records:
+        if it.link:
+            tree(it)
+    for f in parser.files:
+        for it in f.records:
+            tree(it)
+        if f.status:
+            f.status["item"].raw = True
     for _, stmts, _, _ in parser.paras:
         for st in walk_statements(stmts or []):
             op = st["op"]
@@ -2022,8 +2886,14 @@ def find_raw(parser):
                 look = [st["src"]]
             elif op == "string":
                 look = [st["into"]]
-            elif op == "call":
-                look = [a[1] for m, a in st["args"] if m != "val" and a[0] == "ref"]
+            elif op in ("call", "invoke"):
+                look = [a[1] for m, a in st["args"] if m != "val" and a and a[0] == "ref"]
+                if op == "invoke" and st["ret"]:
+                    look.append(st["ret"])
+            elif op == "set_pointer":
+                look = [ref for kind, ref in st["to"] + [st["src"]] if kind == "of"]
+            elif op == "sort_table":
+                tree(st["table"]["item"])
             elif op == "move":
                 src = st["src"]
                 group = src[0] == "ref" and src[1]["item"].children
@@ -2133,6 +3003,13 @@ def finish_items(parser):
             base = base.redefines
         room[id(base)] = max(room.get(id(base), 0), rec.size)
     for rec in parser.records:
+        base = rec
+        while base.redefines is not None:
+            base = base.redefines
+        rec.room = room[id(base)]
+        if rec.link and rec.template is None:
+            place(rec, 0, [])
+            continue
         if rec.redefines is not None:
             place(rec, rec.redefines.offset, [])
             continue
@@ -2206,8 +3083,20 @@ def finish_items(parser):
                         init(ch, here + (ch.offset - it.offset))
 
     for rec in parser.records:
-        if rec.redefines is None or rec.value is not None:
+        if (rec.redefines is None or rec.value is not None) and \
+                not (rec.link and rec.template is None):
             init(rec, rec.offset)
+
+    def move(it, by):
+        it.offset -= by
+        it.sym = ""
+        for ch in it.children:
+            move(ch, by)
+    for rec in parser.records:
+        if rec.link:
+            if rec.template is not None:
+                rec.template = rec.offset
+            move(rec, rec.offset)
     return total, image
 
 
@@ -2239,11 +3128,23 @@ def written_by(st):
         out.append(st["dst"])
     elif op == "set_true":
         out += [{"item": cn.parent, "subs": subs, "rs": None} for _, cn, subs in st["conds"]]
+    elif op == "set_pointer":
+        # who knows what is written through the pointer
+        out += [ref for kind, ref in st["to"] + [st["src"]] if kind == "of"]
     elif op == "call":
         out += [a[1] for mode, a in st["args"] if mode == "ref" and a[0] == "ref"]
         if st["ret"]:
             out.append(st["ret"])
     return out
+
+
+def performs(st):
+    """The paragraphs a statement performs: (first, last)"""
+    if st.get("target"):
+        return [(st["target"], st.get("thru") or st["target"])]
+    if st.get("handler"):
+        return [(st["handler"], st["handler"])]
+    return st.get("targets", ())
 
 
 def find_constants(parser, image):
@@ -2264,7 +3165,7 @@ def find_constants(parser, image):
     for it in parser.items:
         rec = it.record()
         value, it.const = it.const, None
-        if id(rec) in dirty or it.dims or it.redefines is not None:
+        if id(rec) in dirty or it.dims or it.redefines is not None or rec.link:
             continue
         if rec.redefines is not None or it.name == "RETURN-CODE":
             continue
@@ -2557,8 +3458,8 @@ class Numbers:
         if b.inexact or b.dd:
             raise self.err("division by a quotient is not supported; compute it in steps")
         if b.n.k == "c":
-            if b.n.a == 0:
-                raise self.err("division by zero")
+            if b.n.a == 0:  # the program finds out, if it gets there
+                return self.f_div(a, Frac(Int("hid", self.hidden_slot(8), None, 0, 1)))
             flip = b.n.a < 0
             f = self.reduce(Frac(imul(a.n, ic(-b.d if flip else b.d)), a.d * abs(b.n.a), a.dd))
             if a.inexact:
@@ -3658,6 +4559,16 @@ class Numbers:
 
     # --- functions that give a number
     def length_of(self, x):
+        if x[0] == "func" and x[1] in self.TEXT_FUNCTIONS:
+            pool = self.mkpool()
+            s = self.alnum_src(x, pool)
+            if s[0] == "lit":
+                return ic(len(s[1]))
+            if s[2][0] == "c":
+                return ic(s[2][1])
+            at = self.hidden_slot(8)
+            self.e("movq %%%s, %s" % (s[2][1], at))
+            return Int("hid", at, None, 0, 1 << 31)
         if x[0] == "ref":
             r = x[1]
             if r["rs"] is None:
@@ -3687,6 +4598,27 @@ class Numbers:
         return Int("hid", slot, None, f.n.lo, f.n.hi)
 
     def func_number(self, name, args):
+        if name == "NUMVAL":
+            pool = self.mkpool()
+            s = self.alnum_src(args[0], pool)
+            if s[0] == "lit":
+                m, ln, n = Mem(self.lit(s[1] or b" "), 0), ("imm", len(s[1])), len(s[1])
+            else:
+                m, ln = s[1], ("imm", s[2][1]) if s[2][0] == "c" else ("reg", s[2][1])
+                n = s[2][1] if s[2][0] == "c" else 37
+            whole = min(n, 19)
+            scale = min(max(n - 1, 0), 18)
+            self.parallel_moves([("rsi", ("lea", m)), ("rcx", ln), ("r8", ("imm", scale))])
+            self.helpers.add("numval")
+            self.e("call _cob_numval")
+            a = self.hidden_slot(8)
+            top = 10 ** (whole + scale)
+            wide = top >= 1 << 63
+            self.e("movq %%rax, %s" % a)
+            b = self.hidden_slot(8) if wide else None
+            if wide:
+                self.e("movq %%rdx, %s" % b)
+            return Frac(Int("hid", a, b, -top, top), 10 ** scale)
         if name == "ORD":
             pool = self.mkpool()
             s = self.alnum_src(args[0], pool)
@@ -3886,12 +4818,61 @@ class Text:
         self.guarded(pool, make)
         return ("mem", buf, ("c", size))
 
+    TEXT_FUNCTIONS = {"UPPER-CASE", "LOWER-CASE", "REVERSE", "TRIM", "TRIM-LEADING", "TRIM-TRAILING",
+                      "CHAR", "CURRENT-DATE"}
     CASE = {"UPPER-CASE": bytes(b - 32 if 97 <= b <= 122 else b for b in range(256)),
             "LOWER-CASE": bytes(b + 32 if 65 <= b <= 90 else b for b in range(256))}
 
     def function_text(self, name, args, pool):
-        """FUNCTION UPPER-CASE, LOWER-CASE and REVERSE, in a buffer"""
-        if name not in ("UPPER-CASE", "LOWER-CASE", "REVERSE"):
+        """A function that gives text, in a buffer"""
+        if name == "CURRENT-DATE":
+            buf = self.buffer(24)
+
+            def make():
+                day, time = self.temp(18), self.temp(18)
+                self.g_accept({"from": "YYYYMMDD", "dst": [day]})
+                self.g_accept({"from": "TIME", "dst": [time]})
+                for t, at in (day, 0), (time, 8):
+                    self.e("movq %s, %%rax" % self.addr(t, self.mkpool())[0])
+                    self.put_digits(buf.at(at), 8)
+                self.store_bytes(buf.at(16), b"+0000", self.mkpool())
+            self.guarded(pool, make)
+            return ("mem", buf, ("c", 21))
+        if name == "CHAR":
+            buf = self.buffer(1)
+
+            def make():
+                t = self.temp(9)
+                self.assign(t, self.lower(args[0]))
+                self.e("movl %s, %%eax" % self.addr(t, self.mkpool())[0])
+                self.e("decl %eax")
+                self.e("movb %%al, %s" % buf)
+            self.guarded(pool, make)
+            return ("mem", buf, ("c", 1))
+        if name.startswith("TRIM"):
+            at, size = self.slot(), self.slot()
+
+            def make():
+                p = self.mkpool()
+                x = self.alnum_src(args[0], p)
+                if x[0] == "lit":
+                    m, ln = Mem(self.lit(x[1]), 0), ("imm", len(x[1]))
+                else:
+                    m, ln = x[1], ("imm", x[2][1]) if x[2][0] == "c" else ("reg", x[2][1])
+                self.parallel_moves([("rsi", ("lea", m)), ("rcx", ln)])
+                self.helpers.add("trim")
+                if name != "TRIM-LEADING":
+                    self.e("call _cob_trim_right")
+                if name != "TRIM-TRAILING":
+                    self.e("call _cob_trim_left")
+                self.e("movq %%rsi, %s" % at)
+                self.e("movq %%rcx, %s" % size)
+            self.guarded(pool, make)
+            a, b = pool.take(), pool.take()
+            self.e("movq %s, %%%s" % (at, a))
+            self.e("movq %s, %%%s" % (size, b))
+            return ("mem", Mem("", 0, a), ("r", b))
+        if name not in self.TEXT_FUNCTIONS:
             t = self.temp(18)
             self.guarded(pool, lambda: self.assign(t, self.func_number(name, args)))
             return self.number_text(t, pool)
@@ -4793,6 +5774,109 @@ def runs(sym):
 
 # The run-time routines, as assembly. Each keeps rbx, rbp and r12 to r15.
 HELPERS = {
+    # rcx bytes at rsi, without the spaces at an end
+    "trim": """
+_cob_trim_right:
+	testq %rcx, %rcx
+	jle 1f
+	cmpb $32, -1(%rsi,%rcx)
+	jne 1f
+	decq %rcx
+	jmp _cob_trim_right
+_cob_trim_left:
+	testq %rcx, %rcx
+	jle 1f
+	cmpb $32, (%rsi)
+	jne 1f
+	incq %rsi
+	decq %rcx
+	jmp _cob_trim_left
+1:	ret
+""",
+    # FUNCTION NUMVAL: rcx bytes at rsi -> rdx:rax, 10^r8 times the number. What is no part of a
+    # number is passed over, as GnuCOBOL does.
+    "numval": """
+_cob_numval:
+	pushq %rbx
+	xorl %eax, %eax
+	xorl %edx, %edx
+	xorl %r9d, %r9d
+	xorl %r10d, %r10d
+	movl $10, %r11d
+1:	testq %rcx, %rcx
+	jle 6f
+	movzbl (%rsi), %ebx
+	incq %rsi
+	decq %rcx
+	cmpl $46, %ebx
+	jne 2f
+	movl $1, %r9d
+	jmp 1b
+2:	cmpl $45, %ebx
+	je 3f
+	movl %ebx, %edi
+	orl $32, %edi
+	cmpl $99, %edi
+	je 30f
+	cmpl $100, %edi
+	jne 4f
+	cmpq $0, %rcx
+	je 1b
+	movzbl (%rsi), %edi
+	orl $32, %edi
+	cmpl $98, %edi
+	jne 1b
+	jmp 3f
+30:	cmpq $0, %rcx
+	je 1b
+	movzbl (%rsi), %edi
+	orl $32, %edi
+	cmpl $114, %edi
+	jne 1b
+3:	movl $1, %r10d
+	jmp 1b
+4:	subl $48, %ebx
+	cmpl $9, %ebx
+	ja 1b
+	testl %r9d, %r9d
+	je 5f
+	testq %r8, %r8
+	je 1b
+	decq %r8
+5:	call 9f
+	addq %rbx, %rax
+	adcq $0, %rdx
+	jmp 1b
+6:	testq %r8, %r8
+	je 7f
+	decq %r8
+	call 9f
+	jmp 6b
+7:	testl %r10d, %r10d
+	je 8f
+	negq %rax
+	adcq $0, %rdx
+	negq %rdx
+8:	popq %rbx
+	ret
+9:	imulq $10, %rdx, %rdi
+	mulq %r11
+	addq %rdi, %rdx
+	ret
+""",
+    "nocall": """
+_cob_nocall:
+	movl $2, %edi
+	leaq NOCALL(%rip), %rsi
+	movl $43, %edx
+	movl $1, %eax
+	syscall
+	movl $1, %edi
+	jmp _cob_leave
+	.section .rodata
+NOCALL:	.ascii "cobasm: error: CALL of an unknown program \\n"
+	.text
+""",
     # rax bytes at rsi to the ecx bytes at rdi, against the right edge
     "just": """
 _cob_just:
@@ -5625,14 +6709,1547 @@ _cob_dfix:
 }
 
 
+FILE_HELPERS = r'''
+# A file's block: 0 its descriptor + 1, 8 mode (1 input, 2 output, 3 i-o, 4 extend), 16 position
+# and 24 end in the buffer, 32 at the end, 40 a record was read, 48 bytes read so far, 56 record number,
+# 64 the last line has no line feed yet, 72 START was here, 80 scratch, 128 the buffer
+	.set FBUF, 65536
+# rdi block, rsi rdx name, ecx mode, r8d 1 optional 2 relative -> eax status
+_cob_fopen:
+	movl $41, %eax
+	cmpq $0, (%rdi)
+	jne 9f
+	leaq FNAME(%rip), %r9
+	cmpq $4095, %rdx
+	jbe 1f
+	movl $4095, %edx
+1:	xorl %eax, %eax
+	xorl %r10d, %r10d
+2:	cmpq %rdx, %r10
+	jae 3f
+	movb (%rsi,%r10), %r11b
+	testb %r11b, %r11b
+	je 3f
+	movb %r11b, (%r9,%r10)
+	incq %r10
+	cmpb $32, %r11b
+	je 2b
+	movq %r10, %rax
+	jmp 2b
+3:	movb $0, (%r9,%rax)
+	testq %rax, %rax
+	movl $31, %eax
+	je 9f
+	xorl %esi, %esi
+	cmpl $1, %ecx
+	je 5f
+	movl $2, %esi
+	cmpl $3, %ecx
+	je 5f
+	cmpl $4, %ecx
+	je 4f
+	movl $0x241, %esi
+	testb $2, %r8b
+	je 5f
+	movl $0x242, %esi
+	jmp 5f
+4:	testb $2, %r8b
+	jne 5f
+	movl $0x401, %esi
+5:	xorl %r10d, %r10d
+6:	pushq %rdi
+	pushq %rcx
+	movq %r9, %rdi
+	movl $438, %edx
+	movl $2, %eax
+	syscall
+	popq %rcx
+	popq %rdi
+	testq %rax, %rax
+	js 7f
+	incq %rax
+	movq %rax, (%rdi)
+	movq %rcx, 8(%rdi)
+	xorl %eax, %eax
+	movq %rax, 16(%rdi)
+	movq %rax, 24(%rdi)
+	movq %rax, 32(%rdi)
+	movq %rax, 40(%rdi)
+	movq %rax, 48(%rdi)
+	movq %rax, 56(%rdi)
+	movq %rax, 64(%rdi)
+	movq %rax, 72(%rdi)
+	movl %r10d, %eax
+	ret
+7:	cmpq $-2, %rax
+	jne 8f
+	movl $35, %eax
+	testb $1, %r8b
+	je 9f
+	testl %r10d, %r10d
+	jne 9f
+	movl $5, %r10d
+	orl $0x40, %esi
+	cmpl $1, %ecx
+	jne 6b
+	xorl %esi, %esi
+	leaq FNULL(%rip), %r9
+	jmp 6b
+8:	movl $37, %edx
+	cmpq $-13, %rax
+	je 10f
+	cmpq $-21, %rax
+	je 10f
+	cmpq $-30, %rax
+	je 10f
+	movl $30, %edx
+10:	movl %edx, %eax
+9:	ret
+
+# rdi block: the next piece of the file; rax its length, 0 at the end. Keeps the rest.
+_cob_ffill:
+	pushq %rdi
+	pushq %rsi
+	pushq %rdx
+	pushq %rcx
+	movq (%rdi), %rax
+	leaq 128(%rdi), %rsi
+	leaq -1(%rax), %rdi
+	movl $FBUF, %edx
+	xorl %eax, %eax
+	syscall
+	popq %rcx
+	popq %rdx
+	popq %rsi
+	popq %rdi
+	testq %rax, %rax
+	jns 1f
+	xorl %eax, %eax
+1:	movq $0, 16(%rdi)
+	movq %rax, 24(%rdi)
+	testq %rax, %rax
+	ret
+
+# rdi block, rsi record, rdx size: the next line
+_cob_freadl:
+	movl $47, %eax
+	cmpq $0, (%rdi)
+	je 99f
+	testb $1, 8(%rdi)
+	je 99f
+	movl $46, %eax
+	cmpq $0, 32(%rdi)
+	jne 99f
+	pushq %rbx
+	pushq %rbp
+	xorl %ebp, %ebp
+	xorl %ebx, %ebx
+	movdqa FCTL(%rip), %xmm7
+	movq 16(%rdi), %rcx
+1:	leaq 16(%rcx), %rax
+	cmpq 24(%rdi), %rax
+	ja 2f
+	leaq 16(%rbp), %rax
+	cmpq %rdx, %rax
+	jae 2f
+	movdqu 128(%rdi,%rcx), %xmm0
+	movdqa %xmm0, %xmm1
+	pminub %xmm7, %xmm1
+	pcmpeqb %xmm0, %xmm1
+	movdqu %xmm0, (%rsi,%rbp)
+	pmovmskb %xmm1, %eax
+	testl %eax, %eax
+	jne 11f
+	addq $16, %rcx
+	addq $16, %rbp
+	jmp 1b
+11:	bsfl %eax, %eax
+	addq %rax, %rcx
+	addq %rax, %rbp
+2:	cmpq 24(%rdi), %rcx
+	jb 3f
+	call _cob_ffill
+	je 7f
+	xorl %ecx, %ecx
+3:	movzbl 128(%rdi,%rcx), %eax
+	incq %rcx
+	cmpb $32, %al
+	jae 5f
+	cmpb $10, %al
+	je 8f
+	cmpb $13, %al
+	jne 4f
+	call 20f
+	cmpl $10, %r8d
+	je 6f
+	movl $13, %eax
+4:	movl $0x08009300, %r8d
+	btl %eax, %r8d
+	jc 5f
+	movl $9, %ebx
+5:	movb %al, (%rsi,%rbp)
+	incq %rbp
+	cmpq %rdx, %rbp
+	jb 1b
+	# the record is full: a line that goes on is cut in pieces
+	call 20f
+	cmpl $-1, %r8d
+	je 8f
+	cmpl $10, %r8d
+	je 6f
+	cmpl $13, %r8d
+	jne 55f
+	incq %rcx
+	call 20f
+	cmpl $10, %r8d
+	je 6f
+55:	movl $6, %ebx
+	jmp 8f
+6:	incq %rcx
+	jmp 8f
+7:	xorl %ecx, %ecx
+	testq %rbp, %rbp
+	jne 8f
+	movq $1, 32(%rdi)
+	movq $0, 40(%rdi)
+	movl $10, %ebx
+	jmp 9f
+8:	movq %rcx, 16(%rdi)
+	movq $1, 40(%rdi)
+	subq %rbp, %rdx
+	leaq (%rsi,%rbp), %rdi
+	movq %rdx, %rcx
+	movb $32, %al
+	rep stosb
+9:	movl %ebx, %eax
+	popq %rbp
+	popq %rbx
+99:	ret
+	# r8d the byte at rcx, or -1
+20:	movl $-1, %r8d
+	cmpq 24(%rdi), %rcx
+	jb 21f
+	call _cob_ffill
+	movl $0, %ecx
+	je 22f
+21:	movzbl 128(%rdi,%rcx), %r8d
+22:	ret
+
+# rdi block, rsi record, rdx size, ecx 1 when records carry their length: eax status, rdx length
+_cob_freads:
+	movl $47, %eax
+	cmpq $0, (%rdi)
+	je 99f
+	testb $1, 8(%rdi)
+	je 99f
+	movl $46, %eax
+	cmpq $0, 32(%rdi)
+	jne 99f
+	pushq %rbx
+	pushq %rbp
+	movq %rdx, %rbp
+	testl %ecx, %ecx
+	je 1f
+	pushq %rsi
+	leaq 80(%rdi), %rsi
+	movl $4, %edx
+	call 20f
+	popq %rsi
+	cmpq $4, %rbx
+	jne 7f
+	movzwl 80(%rdi), %edx
+	xchgb %dh, %dl
+	cmpq %rbp, %rdx
+	jbe 2f
+	movq %rbp, %rdx
+	jmp 2f
+1:	movq %rbp, %rdx
+2:	call 20f
+	testq %rbx, %rbx
+	je 7f
+	movq $1, 40(%rdi)
+	movq %rbx, %rdx
+	xorl %eax, %eax
+	jmp 8f
+7:	movq $1, 32(%rdi)
+	movq $0, 40(%rdi)
+	movl $10, %eax
+8:	popq %rbp
+	popq %rbx
+99:	ret
+	# rdx bytes to rsi: rbx how many there were
+20:	xorl %ebx, %ebx
+21:	cmpq %rdx, %rbx
+	jae 23f
+	movq 24(%rdi), %rcx
+	subq 16(%rdi), %rcx
+	jne 22f
+	call _cob_ffill
+	jne 21b
+	jmp 23f
+22:	movq %rdx, %rax
+	subq %rbx, %rax
+	cmpq %rax, %rcx
+	cmovaq %rax, %rcx
+	addq %rcx, %rbx
+	addq %rcx, 48(%rdi)
+	pushq %rdi
+	pushq %rsi
+	movq 16(%rdi), %rax
+	addq %rcx, 16(%rdi)
+	leaq 128(%rdi,%rax), %r8
+	leaq (%rsi,%rbx), %rdi
+	subq %rcx, %rdi
+	movq %r8, %rsi
+	rep movsb
+	popq %rsi
+	popq %rdi
+	jmp 21b
+23:	ret
+
+# rdi block: write what waits in the buffer; eax 0 or a status
+_cob_fflush:
+	pushq %rsi
+	pushq %rdx
+	leaq 128(%rdi), %rsi
+	movq 16(%rdi), %rdx
+	movq $0, 16(%rdi)
+	call _cob_fraw
+	popq %rdx
+	popq %rsi
+	ret
+# rdi block: write rdx bytes at rsi to it now
+_cob_fraw:
+	testq %rdx, %rdx
+	je 2f
+1:	pushq %rdi
+	movq (%rdi), %rdi
+	decq %rdi
+	movl $1, %eax
+	syscall
+	popq %rdi
+	testq %rax, %rax
+	jle 3f
+	addq %rax, %rsi
+	subq %rax, %rdx
+	jne 1b
+2:	xorl %eax, %eax
+	ret
+3:	movl $30, %ecx
+	cmpq $-28, %rax
+	movl $34, %eax
+	cmovnel %ecx, %eax
+	ret
+# rdi block: rdx bytes at rsi, through the buffer
+_cob_fput:
+	movq 16(%rdi), %rax
+	addq %rdx, %rax
+	cmpq $FBUF, %rax
+	jbe 1f
+	call _cob_fflush
+	testl %eax, %eax
+	jne 2f
+	cmpq $FBUF, %rdx
+	ja _cob_fraw
+1:	pushq %rdi
+	movq 16(%rdi), %rax
+	addq %rdx, 16(%rdi)
+	leaq 128(%rdi,%rax), %rdi
+	movq %rdx, %rcx
+	cmpq $32, %rcx
+	jbe 3f
+	rep movsb
+	popq %rdi
+	xorl %eax, %eax
+2:	ret
+3:	jrcxz 5f
+4:	movb (%rsi), %al
+	movb %al, (%rdi)
+	incq %rsi
+	incq %rdi
+	decq %rcx
+	jne 4b
+5:	popq %rdi
+	xorl %eax, %eax
+	ret
+
+# rdi block, rsi record, rdx size, rcx lines (-1 a page), r8d: 1 a line, 2 ADVANCING, 4 BEFORE,
+# 8 records carry their length
+_cob_fwrite:
+	movl $48, %eax
+	cmpq $0, (%rdi)
+	je 99f
+	testb $1, 8(%rdi)
+	jne 99f
+	pushq %rbx
+	pushq %rbp
+	pushq %r12
+	pushq %r13
+	movq %rcx, %rbx
+	movl %r8d, %ebp
+	movq %rsi, %r12
+	testb $1, %bpl
+	je 4f
+1:	testq %rdx, %rdx
+	je 2f
+	cmpb $32, -1(%rsi,%rdx)
+	jne 2f
+	decq %rdx
+	jmp 1b
+2:	movl $71, %eax
+	movq %rdx, %rcx
+3:	jrcxz 4f
+	cmpb $32, -1(%rsi,%rcx)
+	jb 9f
+	decq %rcx
+	jmp 3b
+4:	movq %rdx, %r13
+	movl %ebp, %eax
+	andl $6, %eax
+	cmpl $2, %eax
+	jne 5f
+	call 20f
+	testl %eax, %eax
+	jne 9f
+5:	testb $8, %bpl
+	je 6f
+	movl %r13d, %eax
+	xchgb %ah, %al
+	movzwl %ax, %eax
+	movl %eax, 80(%rdi)
+	leaq 80(%rdi), %rsi
+	movl $4, %edx
+	call _cob_fput
+	testl %eax, %eax
+	jne 9f
+6:	movq %r12, %rsi
+	movq %r13, %rdx
+	call _cob_fput
+	testl %eax, %eax
+	jne 9f
+	movl %ebp, %ecx
+	andl $6, %ecx
+	xorl %eax, %eax
+	cmpl $2, %ecx
+	sete %al
+	movq %rax, 64(%rdi)
+	movl $0, %eax
+	je 9f
+	testb $4, %bpl
+	je 7f
+	call 20f
+	jmp 9f
+7:	testb $1, %bpl
+	je 9f
+	leaq FMARKS(%rip), %rsi
+	movl $1, %edx
+	call _cob_fput
+9:	popq %r13
+	popq %r12
+	popq %rbp
+	popq %rbx
+99:	ret
+	# the line feeds, or a carriage return for none, or a form feed
+20:	leaq FMARKS+1(%rip), %rsi
+	testq %rbx, %rbx
+	js 22f
+	jne 21f
+	incq %rsi
+	jmp 22f
+21:	leaq FMARKS(%rip), %rsi
+	movl $1, %edx
+	call _cob_fput
+	testl %eax, %eax
+	jne 23f
+	decq %rbx
+	jne 21b
+	xorl %eax, %eax
+	ret
+22:	movl $1, %edx
+	call _cob_fput
+23:	ret
+
+# rdi block, rsi record, rdx size: the record that was read last
+_cob_frewrite:
+	movl $49, %eax
+	cmpq $0, (%rdi)
+	je 1f
+	cmpq $3, 8(%rdi)
+	jne 1f
+	movl $43, %eax
+	cmpq $0, 40(%rdi)
+	je 1f
+	movq $0, 40(%rdi)
+	movq 48(%rdi), %r10
+	subq %rdx, %r10
+	movq (%rdi), %rdi
+	decq %rdi
+	movl $18, %eax
+	syscall
+	movl $30, %ecx
+	cmpq %rdx, %rax
+	movl $0, %eax
+	cmovnel %ecx, %eax
+1:	ret
+
+_cob_fclose:
+	movl $42, %eax
+	cmpq $0, (%rdi)
+	je 2f
+	xorl %eax, %eax
+	testb $1, 8(%rdi)
+	jne 1f
+	cmpq $0, 64(%rdi)
+	je 3f
+	cmpq $2, 8(%rdi)
+	jne 3f
+	leaq FMARKS(%rip), %rsi
+	movl $1, %edx
+	call _cob_fput
+3:	call _cob_fflush
+1:	pushq %rax
+	pushq %rdi
+	movq (%rdi), %rdi
+	decq %rdi
+	movl $3, %eax
+	syscall
+	popq %rdi
+	movq $0, (%rdi)
+	popq %rax
+2:	ret
+
+# eax a status: dx its two digits
+_cob_fstat:
+	pushq %rax
+	movl $10, %ecx
+	xorl %edx, %edx
+	divl %ecx
+	shll $8, %edx
+	leal 0x3030(%rax,%rdx), %edx
+	popq %rax
+	ret
+
+# at the end of the program
+_cob_fcloseall:
+	pushq %rbx
+	leaq FILES(%rip), %rbx
+1:	movq (%rbx), %rdi
+	testq %rdi, %rdi
+	je 2f
+	call _cob_fclose
+	addq $8, %rbx
+	jmp 1b
+2:	popq %rbx
+	ret
+
+# eax a status nobody looks at, rsi the file's name: say so and stop
+_cob_fdie:
+	pushq %rax
+	pushq %rsi
+	leaq FERR(%rip), %rsi
+	call 20f
+	popq %rsi
+	call 20f
+	movq (%rsp), %rax
+	leaq FWHY(%rip), %rsi
+1:	cmpb $0, (%rsi)
+	je 3f
+	cmpb %al, (%rsi)
+	je 3f
+2:	incq %rsi
+	cmpb $0, (%rsi)
+	jne 2b
+	incq %rsi
+	jmp 1b
+3:	incq %rsi
+	call 20f
+	leaq FSTAT(%rip), %rsi
+	call 20f
+	popq %rax
+	call _cob_fstat
+	pushq $0x0a29
+	movw %dx, 80+FNAME(%rip)
+	movq %rsp, %rsi
+	pushq %rsi
+	leaq 80+FNAME(%rip), %rsi
+	movb $0, 2(%rsi)
+	call 20f
+	popq %rsi
+	call 20f
+	popq %rax
+	movl $1, %edi
+	jmp _cob_leave
+	# the text at rsi, up to its 0
+20:	xorl %edx, %edx
+21:	cmpb $0, (%rsi,%rdx)
+	je 22f
+	incq %rdx
+	jmp 21b
+22:	movl $2, %edi
+	movl $1, %eax
+	syscall
+	ret
+'''
+
+RELATIVE_HELPERS = r'''
+# A relative file: slots of 8 bytes of length (0: nothing there) and a record.
+# rdi block, rsi record, rdx size, ecx what, r8 key -> eax status.
+# 1 next 2 previous 3 read 4 write next 5 write 6 rewrite last 7 rewrite 8 delete last 9 delete
+# 10 to 14 START = > >= < <=
+_cob_frel:
+	pushq %rbx
+	pushq %rbp
+	pushq %r12
+	pushq %r13
+	pushq %r14
+	movq %rdi, %rbx
+	movq %rsi, %rbp
+	movq %rdx, %r12
+	movl %ecx, %r13d
+	movq %r8, %r14
+	cmpl $3, %ecx
+	jbe 10f
+	cmpl $10, %ecx
+	jae 60f
+	cmpl $5, %ecx
+	jbe 30f
+	# rewrite and delete
+	movl $49, %eax
+	cmpq $0, (%rbx)
+	je 99f
+	cmpq $3, 8(%rbx)
+	jne 99f
+	testb $1, %r13b
+	jne 1f
+	movl $43, %eax
+	cmpq $0, 40(%rbx)
+	je 99f
+	movq $0, 40(%rbx)
+	movq 56(%rbx), %r14
+1:	call 80f
+	cmpl $1, %eax
+	jne 23f
+	cmpl $8, %r13d
+	jae 2f
+	movq %r12, 80(%rbx)
+	jmp 35f
+2:	movq $0, 80(%rbx)
+	call 85f
+	jmp 99f
+
+10:	movl $47, %eax
+	cmpq $0, (%rbx)
+	je 99f
+	testb $1, 8(%rbx)
+	je 99f
+	cmpl $3, %ecx
+	je 20f
+	movl $46, %eax
+	cmpq $0, 32(%rbx)
+	jne 99f
+	movq 56(%rbx), %r14
+	addq 72(%rbx), %r14
+	cmpq $0, 72(%rbx)
+	je 11f
+	cmpl $1, %r13d
+	jne 13f
+	decq %r14
+11:	cmpl $1, %r13d
+	jne 12f
+	incq %r14
+	jmp 13f
+12:	decq %r14
+13:	movq $0, 72(%rbx)
+	call 80f
+	cmpl $1, %eax
+	je 21f
+	testl %eax, %eax
+	je 11b
+	movq $1, 32(%rbx)
+	movq $0, 40(%rbx)
+	movl $10, %eax
+	jmp 99f
+20:	call 80f
+	cmpl $1, %eax
+	jne 23f
+21:	movq %rbp, %rsi
+	movq %r12, %rdx
+	cmpq 80(%rbx), %rdx
+	jbe 22f
+	movq 80(%rbx), %rdx
+22:	call 90f
+	addq $8, %r10
+	movl $17, %eax
+	syscall
+	movq %r14, 56(%rbx)
+	movq $1, 40(%rbx)
+	movq $0, 32(%rbx)
+	movq $0, 72(%rbx)
+	xorl %eax, %eax
+	jmp 99f
+23:	movl $23, %eax
+	jmp 99f
+
+	# write
+30:	movl $48, %eax
+	cmpq $0, (%rbx)
+	je 99f
+	movq 8(%rbx), %rcx
+	cmpq $1, %rcx
+	je 99f
+	cmpl $4, %r13d
+	jne 33f
+	cmpq $3, %rcx
+	je 99f
+	cmpq $4, %rcx
+	jne 31f
+	cmpq $0, 56(%rbx)
+	jne 31f
+	movq (%rbx), %rdi
+	decq %rdi
+	xorl %esi, %esi
+	movl $2, %edx
+	movl $8, %eax
+	syscall
+	leaq 8(%r12), %rcx
+	xorl %edx, %edx
+	divq %rcx
+	movq %rax, 56(%rbx)
+31:	movq 56(%rbx), %r14
+	incq %r14
+	jmp 34f
+33:	movl $24, %eax
+	testq %r14, %r14
+	jle 99f
+	call 80f
+	cmpl $1, %eax
+	jne 34f
+	movl $22, %eax
+	jmp 99f
+34:	movq %r12, 80(%rbx)
+	movq %r14, 56(%rbx)
+35:	call 85f
+	testl %eax, %eax
+	jne 99f
+	call 90f
+	addq $8, %r10
+	movq %rbp, %rsi
+	movq %r12, %rdx
+	movl $18, %eax
+	syscall
+	cmpq %r12, %rax
+	movl $0, %eax
+	je 99f
+	movl $30, %eax
+	jmp 99f
+
+	# START
+60:	movl $47, %eax
+	cmpq $0, (%rbx)
+	je 99f
+	testb $1, 8(%rbx)
+	je 99f
+	movq $1, 32(%rbx)
+	cmpl $11, %r13d
+	jne 61f
+	incq %r14
+61:	cmpl $13, %r13d
+	jne 62f
+	decq %r14
+62:	call 80f
+	cmpl $1, %eax
+	je 64f
+	cmpl $10, %r13d
+	je 23b
+	cmpl $13, %r13d
+	jae 63f
+	testl %eax, %eax
+	jne 23b
+	incq %r14
+	jmp 62b
+63:	decq %r14
+	jg 62b
+	jmp 23b
+64:	movq $0, 32(%rbx)
+	decq %r14
+	movq %r14, 56(%rbx)
+	movq $1, 72(%rbx)
+	xorl %eax, %eax
+99:	popq %r14
+	popq %r13
+	popq %r12
+	popq %rbp
+	popq %rbx
+	ret
+
+	# the length in slot r14: eax 1 there is a record, 0 none, 2 past the end
+80:	movl $2, %eax
+	testq %r14, %r14
+	jle 81f
+	call 90f
+	leaq 80(%rbx), %rsi
+	movl $8, %edx
+	movl $17, %eax
+	syscall
+	cmpq $8, %rax
+	movl $2, %eax
+	jne 81f
+	xorl %eax, %eax
+	cmpq $0, 80(%rbx)
+	je 81f
+	incl %eax
+81:	ret
+	# write it
+85:	call 90f
+	leaq 80(%rbx), %rsi
+	movl $8, %edx
+	movl $18, %eax
+	syscall
+	cmpq $8, %rax
+	movl $0, %eax
+	je 86f
+	movl $30, %eax
+86:	ret
+	# where it is
+90:	movq (%rbx), %rdi
+	decq %rdi
+	leaq 8(%r12), %rax
+	leaq -1(%r14), %r10
+	imulq %rax, %r10
+	ret
+'''
+
+FILE_DATA = r'''
+.balign 16
+FCTL:	.fill 16, 1, 31
+FMARKS:	.byte 10, 12, 13
+FNULL:	.asciz "/dev/null"
+FERR:	.asciz "cobasm: error: "
+FSTAT:	.asciz " (status "
+FWHY:	.byte 10
+	.asciz ": end of file"
+	.byte 22
+	.asciz ": there is a record with that key"
+	.byte 23
+	.asciz ": no such record"
+	.byte 30
+	.asciz ": the system refused it"
+	.byte 31
+	.asciz ": no file name"
+	.byte 34
+	.asciz ": the disk is full"
+	.byte 35
+	.asciz ": file does not exist"
+	.byte 37
+	.asciz ": permission denied"
+	.byte 41
+	.asciz ": it is open already"
+	.byte 42
+	.asciz ": it is not open"
+	.byte 43
+	.asciz ": no record was read before this"
+	.byte 46
+	.asciz ": read past the end"
+	.byte 47
+	.asciz ": it is not open for reading"
+	.byte 48
+	.asciz ": it is not open for writing"
+	.byte 49
+	.asciz ": it is not open for I-O"
+	.byte 71
+	.asciz ": a control character in a line"
+	.byte 0, 0
+'''
+
+
+SORT_HELPERS = r'''
+# Records in memory: SREC where they are, SLEN how many bytes, SROOM how many fit.
+# rsi a record, rdx its size
+_cob_srelease:
+	movq SLEN(%rip), %rax
+	addq %rdx, %rax
+	cmpq SROOM(%rip), %rax
+	jbe 2f
+	pushq %rsi
+	pushq %rdx
+	movq SROOM(%rip), %rsi
+	leaq (%rsi,%rsi), %rdx
+	cmpq $0x100000, %rdx
+	jae 1f
+	movl $0x100000, %edx
+1:	call _cob_sgrow
+	popq %rdx
+	popq %rsi
+2:	movq SREC(%rip), %rdi
+	addq SLEN(%rip), %rdi
+	addq %rdx, SLEN(%rip)
+	movq %rdx, %rcx
+	rep movsb
+	ret
+# room for rdx bytes, where there was room for rsi
+_cob_sgrow:
+	pushq %rdx
+	testq %rsi, %rsi
+	jne 1f
+	xorl %edi, %edi
+	movq %rdx, %rsi
+	movl $3, %edx
+	movl $0x22, %r10d
+	movq $-1, %r8
+	xorl %r9d, %r9d
+	movl $9, %eax
+	jmp 2f
+1:	movq SREC(%rip), %rdi
+	movl $1, %r10d
+	movl $25, %eax
+2:	syscall
+	popq %rdx
+	cmpq $-4096, %rax
+	ja _cob_nomem
+	movq %rax, SREC(%rip)
+	movq %rdx, SROOM(%rip)
+	ret
+_cob_nomem:
+	movl $2, %edi
+	leaq SNOMEM(%rip), %rsi
+	movl $28, %edx
+	movl $1, %eax
+	syscall
+	movl $1, %edi
+	jmp _cob_leave
+
+# rdi the first record, rsi how many, rdx the size of one, rcx compares SA with SB (eax < 0, 0, > 0):
+# rax the pointers to them, in order. A merge sort, so equal records keep their order.
+_cob_sort:
+	pushq %rbx
+	pushq %rbp
+	pushq %r12
+	pushq %r13
+	pushq %r14
+	pushq %r15
+	movq %rcx, SCMP(%rip)
+	movq %rsi, %rbp
+	movq %rdi, %r12
+	movq %rdx, %r13
+	leaq 1(%rsi), %rsi
+	shlq $4, %rsi
+	movq %rsi, SPLEN(%rip)
+	xorl %edi, %edi
+	movl $3, %edx
+	movl $0x22, %r10d
+	movq $-1, %r8
+	xorl %r9d, %r9d
+	movl $9, %eax
+	syscall
+	cmpq $-4096, %rax
+	ja _cob_nomem
+	movq %rax, SPTR(%rip)
+	movq %rax, %rbx
+	xorl %ecx, %ecx
+1:	cmpq %rbp, %rcx
+	jae 2f
+	movq %r12, (%rbx,%rcx,8)
+	addq %r13, %r12
+	incq %rcx
+	jmp 1b
+2:	leaq 8(%rbx,%rbp,8), %r12
+	movl $1, %r13d
+	# rbx from, r12 to, rbp how many, r13 the length of a run
+3:	cmpq %rbp, %r13
+	jae 9f
+	xorl %r14d, %r14d
+4:	cmpq %rbp, %r14
+	jae 8f
+	leaq (%r14,%r13), %rax
+	cmpq %rbp, %rax
+	cmovaq %rbp, %rax
+	leaq (%rax,%r13), %rcx
+	cmpq %rbp, %rcx
+	cmovaq %rbp, %rcx
+	# left r8 to rax, right r9 to rcx, out r14
+	movq %r14, %r8
+	movq %rax, %r9
+	movq %rax, %r15
+5:	cmpq %r15, %r8
+	jae 6f
+	cmpq %rcx, %r9
+	jae 7f
+	movq (%rbx,%r8,8), %rax
+	movq %rax, SA(%rip)
+	movq (%rbx,%r9,8), %rax
+	movq %rax, SB(%rip)
+	pushq %rbx
+	pushq %rbp
+	pushq %rcx
+	pushq %r8
+	pushq %r9
+	pushq %r12
+	pushq %r13
+	pushq %r14
+	pushq %r15
+	call *SCMP(%rip)
+	popq %r15
+	popq %r14
+	popq %r13
+	popq %r12
+	popq %r9
+	popq %r8
+	popq %rcx
+	popq %rbp
+	popq %rbx
+	testl %eax, %eax
+	jle 7f
+6:	cmpq %rcx, %r9
+	jae 4b
+	movq (%rbx,%r9,8), %rax
+	incq %r9
+	movq %rax, (%r12,%r14,8)
+	incq %r14
+	jmp 5b
+7:	movq (%rbx,%r8,8), %rax
+	incq %r8
+	movq %rax, (%r12,%r14,8)
+	incq %r14
+	jmp 5b
+8:	xchgq %rbx, %r12
+	addq %r13, %r13
+	jmp 3b
+9:	movq %rbx, %rax
+	popq %r15
+	popq %r14
+	popq %r13
+	popq %r12
+	popq %rbp
+	popq %rbx
+	ret
+_cob_sfree:
+	movq SPTR(%rip), %rdi
+	movq SPLEN(%rip), %rsi
+	movl $11, %eax
+	syscall
+	ret
+'''
+
+
+class Files:
+    """The part of the code generator that knows files and SORT."""
+
+    MODES = {"INPUT": 1, "OUTPUT": 2, "I-O": 3, "EXTEND": 4}
+
+    def file_label(self, f):
+        if f.label is None:
+            f.label = "F%d" % len(self.file_blocks)
+            self.file_blocks.append(f)
+        return f.label
+
+    def g_io(self, st):
+        f = st["file"]
+        block = Mem(self.file_label(f), 0)
+        what = st["what"]
+        pool = self.mkpool()
+        rel = f.org == "rel"
+        size = f.records[0].size
+        for r in f.records:
+            size = max(size, r.size)
+        key = ("imm", 0)
+        if rel and what != "open" and what != "close" and f.relkey and \
+                (f.access != "SEQUENTIAL" or what == "start"):
+            key = st["key"] if what == "start" else ("ref", f.relkey)
+            t = self.temp(18)
+            self.assign(t, self.lower(key))
+            pool = self.mkpool()
+            r = pool.take()
+            self.e("movq %s, %%%s" % (self.addr(t, pool)[0], r))
+            key = ("reg", r)
+        record = ("lea", Mem("WS", f.records[0].offset))
+        if what == "open":
+            if f.assign[0] == "lit":
+                m, ln = Mem(self.lit(f.assign[1]), 0), ("imm", len(f.assign[1]))
+            else:
+                m, ln = self.addr(f.assign[1], pool)
+                ln = ("imm", ln[1]) if ln[0] == "c" else ("reg", ln[1])
+            self.parallel_moves([("rdi", ("lea", block)), ("rsi", ("lea", m)), ("rdx", ln),
+                                 ("rcx", ("imm", self.MODES[st["mode"]])),
+                                 ("r8", ("imm", f.optional + 2 * rel))])
+            self.e("call _cob_fopen")
+        elif what == "close":
+            self.lea(block, "rdi")
+            self.e("call _cob_fclose")
+        elif rel:
+            self.relative = True
+            random = f.access != "SEQUENTIAL"
+            if what == "read":
+                op = {"NEXT": 1, "PREVIOUS": 2}.get(st["step"]) or (3 if random else 1)
+            elif what == "write":
+                op = 5 if random else 4
+            elif what == "rewrite":
+                op = 7 if random else 6
+            elif what == "delete":
+                op = 9 if random else 8
+            else:
+                neg, op = st["rel"]
+                if neg:
+                    op = {"<": ">=", ">": "<="}.get(op)
+                if op not in ("=", ">", ">=", "<", "<="):
+                    raise self.err("START with that relation is not supported")
+                op = 10 + ["=", ">", ">=", "<", "<="].index(op)
+            if random and not f.relkey and op in (3, 5, 7, 9):
+                raise self.err("%s needs a RELATIVE KEY" % f.name)
+            self.parallel_moves([("rdi", ("lea", block)), ("rsi", record), ("rdx", ("imm", size)),
+                                 ("rcx", ("imm", op)), ("r8", key)])
+            self.e("call _cob_frel")
+        elif what == "read":
+            self.parallel_moves([("rdi", ("lea", block)), ("rsi", record), ("rdx", ("imm", size)),
+                                 ("rcx", ("imm", int(f.variable)))])
+            self.e("call _cob_freadl" if f.org == "line" else "call _cob_freads")
+        elif what == "write":
+            n = ("imm", st["rec"]["item"].size)
+            flags = (f.org == "line") + 8 * f.variable
+            lines = ("imm", 0)
+            if f.varying:
+                t = self.temp(9)
+                self.assign(t, self.lower(("ref", f.varying)))
+                pool = self.mkpool()
+                r = pool.take()
+                self.e("movslq %s, %%%s" % (self.addr(t, pool)[0], r))
+                top = pool.take()
+                self.e("movl $%d, %s" % (size, reg(top, 4)))
+                self.e("cmpq %%%s, %%%s" % (top, r))
+                self.e("cmovaq %%%s, %%%s" % (top, r))
+                n = ("reg", r)
+            if "adv" in st:
+                flags += 2 + 4 * (st["adv"] == "BEFORE")
+                lines = ("imm", -1) if st["lines"] == "PAGE" else self.ev(st["lines"], pool)
+            m, _ = self.addr(st["rec"], pool)
+            self.parallel_moves([("rdi", ("lea", block)), ("rsi", ("lea", m)), ("rdx", n),
+                                 ("rcx", lines), ("r8", ("imm", flags))])
+            self.e("call _cob_fwrite")
+        else:
+            m, _ = self.addr(st["rec"], pool)
+            self.parallel_moves([("rdi", ("lea", block)), ("rsi", ("lea", m)),
+                                 ("rdx", ("imm", size))])
+            self.e("call _cob_frewrite")
+        self.after_io(st, f, what)
+
+    def after_io(self, st, f, what):
+        moved = None
+        if what == "read" and f.varying:
+            moved = self.hidden_slot(8)
+            self.e("movq %%rdx, %s" % moved)
+        if f.status:
+            it = f.status["item"]
+            if it.size != 2 or it.kind == "num" and it.enc != "disp" or it.kind == "bin":
+                raise self.err("the FILE STATUS %s has to be two characters" % it.name)
+            pool = self.mkpool(["r8", "r9", "r10", "r11", "rsi", "rdi"])
+            m, _ = self.addr(f.status, pool)
+            self.e("call _cob_fstat")
+            self.e("movw %%dx, %s" % m)
+        handler = st.get("handler")
+        phrases = [k for k in ("end", "invalid") if st.get(k) is not None]
+        labels = {k: self.new(k) for k in phrases}
+        done, bad = self.new("io"), self.new("ioerr")
+        quiet = f.status and not handler and not phrases
+        good = st.get("good") or moved or f.org == "rel" and f.relkey and what in ("read", "write")
+        if not quiet or good:
+            self.e("cmpl $10, %eax")
+            self.e("jae %s" % (done if quiet else bad))
+        if moved:
+            self.assign(f.varying, Frac(Int("hid", moved, None, 0, 65535)))
+        if f.org == "rel" and f.relkey and what in ("read", "write") and (
+                f.access == "SEQUENTIAL" or st.get("step")):
+            self.assign(f.relkey, Frac(Int("hid", "%s+56(%%rip)" % f.label, None, 0, 10 ** 17)))
+        self.gen_stmts(st.get("good") or [])
+        if phrases:
+            self.e("jmp %s" % done)
+            for k in phrases:
+                self.label(labels[k])
+                self.gen_stmts(st[k])
+                if k != phrases[-1]:
+                    self.e("jmp %s" % done)
+
+        def body():
+            self.label(bad)
+            for k, top in (("end", 20), ("invalid", 30)):
+                if k in labels:
+                    if k == "invalid":
+                        rest = self.new("no")
+                        self.e("cmpl $20, %eax")
+                        self.e("jb %s" % rest)
+                    self.e("cmpl $%d, %%eax" % top)
+                    self.e("jb %s" % labels[k])
+                    if k == "invalid":
+                        self.label(rest)
+            if handler:
+                self.call_para(handler)
+            elif not f.status:
+                name = f.name.encode()
+                if f.assign[0] == "lit":
+                    name += b" (" + f.assign[1] + b")"
+                self.lea(Mem(self.lit(b"file " + name + b"\0"), 0), "rsi")
+                self.e("jmp _cob_fdie")
+                return
+            self.e("jmp %s" % done)
+        if not quiet:
+            self.aside(body)
+        self.label(done)
+
+    # --- SORT
+    def sort_keys(self, keys, where):
+        """Code that compares the elements at SA and SB. where: the item the
+        keys are in, or None when the key is the whole element."""
+        name = "_cob_cmp%d" % len(self.sorts)
+
+        def body():
+            less, more = self.new("less"), self.new("more")
+            self.label(name)
+            keep, self.pinned = self.pinned, {}
+            for up, it in keys:
+                def side(sym, it=it):
+                    def at(pool):
+                        r = pool.take()
+                        self.e("movq %s(%%rip), %%%s" % (sym, r))
+                        return Mem("", it.offset - where.offset, r), ("c", it.size)
+                    return ("ref", {"item": it, "subs": [], "rs": None, "rl": None, "at": at})
+                self.jump(("rel", "<", side("SA"), side("SB")), True, less if up else more)
+                self.jump(("rel", ">", side("SA"), side("SB")), True, more if up else less)
+            self.e("xorl %eax, %eax")
+            self.e("ret")
+            self.label(less)
+            self.e("movl $-1, %eax")
+            self.e("ret")
+            self.label(more)
+            self.e("movl $1, %eax")
+            self.e("ret")
+            self.pinned = keep
+        self.sorts.append(body)
+        self.aside(body)
+        return name
+
+    def g_sort_table(self, st):
+        ref = st["table"]
+        it = ref["item"]
+        stride, count = it.dims[-1]
+        name = self.sort_keys(st["keys"], it)
+        first = dict(ref, subs=ref["subs"] + [("num", 1)])
+        pool = self.mkpool()
+        m, _ = self.addr(first, pool)
+        base = self.hidden_slot(8)
+        t = pool.take()
+        self.lea(m, t)
+        self.e("movq %%%s, %s" % (t, base))
+        self.parallel_moves([("rdi", ("reg", t)), ("rsi", ("imm", count)), ("rdx", ("imm", stride)),
+                             ("rcx", ("lea", Mem(name, 0)))])
+        self.e("call _cob_sort")
+        # through the stream, in their order, and back
+        self.e("movq $0, SLEN(%rip)")
+        top = self.new("sort")
+        for r in ("rbx", "rbp"):
+            self.push(r)
+        self.e("movq %rax, %rbx")
+        self.e("movl $%d, %%ebp" % count)
+        self.label(top)
+        self.e("movq (%rbx), %rsi")
+        self.e("addq $8, %rbx")
+        self.e("movl $%d, %%edx" % stride)
+        self.e("call _cob_srelease")
+        self.e("decl %ebp")
+        self.e("jne %s" % top)
+        for r in ("rbp", "rbx"):
+            self.pop(r)
+        self.e("movq SREC(%rip), %rsi")
+        self.e("movq %s, %%rdi" % base)
+        self.e("movq SLEN(%rip), %rcx")
+        self.e("rep movsb")
+        self.e("movq $0, SLEN(%rip)")
+        self.e("call _cob_sfree")
+
+    def g_sort_file(self, st):
+        f = st["file"]
+        rec = f.records[0]
+        size = max(r.size for r in f.records)
+        name = self.sort_keys(st["keys"], rec)
+        self.e("movq $0, SLEN(%rip)")
+        whole = {"item": rec, "subs": [], "rs": None, "rl": None}
+        if st["input"]:
+            self.call_para(*st["input"])
+        for g in st["using"]:
+            self.g_io({"op": "io", "what": "open", "file": g, "mode": "INPUT"})
+            top, end = self.new("sort"), self.new("sorted")
+            self.label(top)
+            self.g_io({"op": "io", "what": "read", "file": g, "step": None,
+                       "end": [{"op": "jump", "to": end}],
+                       "good": [{"op": "move", "src": ("ref", self.record_of(g)), "dst": [whole]},
+                                {"op": "release", "file": f}, {"op": "jump", "to": top}]})
+            self.label(end)
+            self.g_io({"op": "io", "what": "close", "file": g})
+        self.e("movq SREC(%rip), %rdi")
+        self.e("movq SLEN(%rip), %rax")
+        self.e("xorl %edx, %edx")
+        self.e("movl $%d, %%ecx" % size)
+        self.e("divq %rcx")
+        self.parallel_moves([("rsi", ("reg", "rax")), ("rdx", ("imm", size)),
+                             ("rcx", ("lea", Mem(name, 0)))])
+        self.e("movq %rsi, SLEFT(%rip)")
+        self.e("call _cob_sort")
+        self.e("movq %rax, SNEXT(%rip)")
+        if st["output"]:
+            self.call_para(*st["output"])
+        else:
+            for k, g in enumerate(st["giving"]):
+                if k:
+                    raise self.err("SORT ... GIVING more than one file is not supported")
+                self.g_io({"op": "io", "what": "open", "file": g, "mode": "OUTPUT"})
+                top, end = self.new("sort"), self.new("sorted")
+                self.label(top)
+                self.g_return({"op": "return", "file": f, "end": [{"op": "jump", "to": end}],
+                               "good": [{"op": "move", "src": ("ref", whole), "dst": [self.record_of(g)]},
+                                        {"op": "io", "what": "write", "file": g,
+                                         "rec": self.record_of(g)}, {"op": "jump", "to": top}]})
+                self.label(end)
+                self.g_io({"op": "io", "what": "close", "file": g})
+        self.e("call _cob_sfree")
+        self.e("movq $0, SLEN(%rip)")
+
+    @staticmethod
+    def record_of(f):
+        return {"item": max(f.records, key=lambda r: r.size), "subs": [], "rs": None, "rl": None}
+
+    def g_jump(self, st):
+        self.e("jmp %s" % st["to"])
+
+    def g_release(self, st):
+        f = st["file"]
+        self.lea(Mem("WS", f.records[0].offset), "rsi")
+        self.e("movl $%d, %%edx" % max(r.size for r in f.records))
+        self.e("call _cob_srelease")
+
+    def g_return(self, st):
+        f = st["file"]
+        end, done = self.new("end"), self.new("ret")
+        self.e("subq $1, SLEFT(%rip)")
+        self.e("jb %s" % end)
+        self.e("movq SNEXT(%rip), %rax")
+        self.e("addq $8, SNEXT(%rip)")
+        self.e("movq (%rax), %rsi")
+        self.lea(Mem("WS", f.records[0].offset), "rdi")
+        self.e("movl $%d, %%ecx" % max(r.size for r in f.records))
+        self.e("rep movsb")
+        self.gen_stmts(st.get("good") or [])
+        self.e("jmp %s" % done)
+        self.label(end)
+        self.e("movq $0, SLEFT(%rip)")
+        self.gen_stmts(st.get("end") or [])
+        self.label(done)
+
+
+class Programs:
+    """The part of the code generator that knows CALL between programs."""
+
+    def g_wait(self, st):
+        self.helpers.add("accept")
+        self.e("call _cob_accept")
+
+    def g_goback(self, st):
+        self.e("jmp %s" % self.leave)
+
+    def pointer(self, it):
+        """Where the address of a LINKAGE or LOCAL-STORAGE record is kept"""
+        root = it.record()
+        while root.redefines is not None:
+            root = root.redefines
+        if root.ptr is None:
+            root.ptr = "HID+%d(%%rip)" % self.hidden_room(8)
+        return root.ptr
+
+    def prologue(self, p, n):
+        """A program that is called: keep what a caller of itself may need."""
+        self.label("_cob_prog%d" % n)
+        self.leave = self.new("leave")
+        roots = [r for r in p.records if r.link and r.redefines is None]
+        saved = [self.pointer(r) for r in roots]
+        frame = "HID+%d(%%rip)" % self.hidden_room(8)
+        self.hidden = (self.hidden + 7) & ~7
+        self.frame = saved + [frame]
+        self.frame_at = self.hidden
+        self.frame_size = "HLEN%d" % n if p.recursive else None
+        for s in self.frame:
+            self.e("pushq %s" % s)
+        if p.recursive:
+            self.e("subq $%s, %%rsp" % self.frame_size)
+            self.e("leaq HID+%d(%%rip), %%rsi" % self.frame_at)
+            self.e("movq %rsp, %rdi")
+            self.e("movl $%s, %%ecx" % self.frame_size)
+            self.e("rep movsb")
+        self.e("movq %%rsp, %s" % frame)
+        for k, (mode, it) in enumerate(p.using):
+            self.e("movq ARGV+%d(%%rip), %%rax" % (8 * k))
+            self.e("movq %%rax, %s" % self.pointer(it))
+        if p.returning is not None:
+            self.e("movq ARGV+%d(%%rip), %%rax" % (8 * self.most_args))
+            self.e("movq %%rax, %s" % self.pointer(p.returning))
+        for r in roots:
+            if r.template is not None:
+                room = (r.room + 15) & ~15
+                self.e("subq $%d, %%rsp" % room)
+                self.e("movq %%rsp, %s" % r.ptr)
+                self.copy_words("WS+%d(%%rip)" % r.template, "(%rsp)", r.room)
+        if p.initial:
+            self.reset(p)
+        if "RETURN-CODE" in self.shared:
+            self.e("movl $0, WS+%d(%%rip)" % self.shared["RETURN-CODE"].offset)
+
+    def copy_words(self, src, dst, n):
+        self.e("leaq %s, %%rsi" % src)
+        self.e("leaq %s, %%rdi" % dst)
+        self.e("movl $%d, %%ecx" % n)
+        self.e("rep movsb")
+
+    def reset(self, p):
+        """Give the WORKING-STORAGE of a program its VALUEs again."""
+        for r in p.records:
+            if r.redefines is None and not r.link and r.name != "RETURN-CODE":
+                data = bytes(self.image[r.offset:r.offset + r.room])
+                self.copy_words("%s(%%rip)" % self.lit(data), "WS+%d(%%rip)" % r.offset, r.room)
+
+    def epilogue(self, n):
+        self.label(self.leave)
+        self.e("movq %s, %%rsp" % self.frame[-1])
+        if self.frame_size:
+            self.e("movq %rsp, %rsi")
+            self.e("leaq HID+%d(%%rip), %%rdi" % self.frame_at)
+            self.e("movl $%s, %%ecx" % self.frame_size)
+            self.e("rep movsb")
+            self.e("movq %rsi, %rsp")
+        for s in reversed(self.frame):
+            self.e("popq %s" % s)
+        self.e("ret")
+
+    def end_program(self, n):
+        if self.frame_size:
+            self.out.append("\t.set %s, %d" % (self.frame_size, self.hidden - self.frame_at))
+
+    def g_invoke(self, st):
+        names = [p.program_id for p in self.programs]
+        known = [k for k, p in enumerate(self.programs) if k and (
+            st["name"][0] != "str" or p.program_id == st["name"][1].decode("latin-1").strip().upper())]
+        there = self.new("called")
+        room = 0
+        callee = self.programs[known[0]] if st["name"][0] == "str" and known else None
+        if callee is not None and len(st["args"]) < len(callee.using):
+            raise self.err("%s needs %d argument(s), has %d" % (
+                callee.program_id, len(callee.using), len(st["args"])))
+        for k, (mode, a) in enumerate(st["args"]):
+            pool = self.mkpool()
+            if a is None:
+                self.e("movq $0, ARGV+%d(%%rip)" % (8 * k))
+                continue
+            if mode == "ref" and a[0] == "ref":
+                m, _ = self.addr(a[1], pool)
+                self.lea(m, "rax")
+                self.e("movq %%rax, ARGV+%d(%%rip)" % (8 * k))
+                continue
+            # the callee gets a copy
+            if a[0] == "ref" and (mode == "content" or a[1]["item"].kind not in ("bin", "num")):
+                m, ln = self.addr(a[1], pool)
+                if ln[0] != "c":
+                    raise self.err("a copy of a variable length cannot be passed")
+                n = ln[1]
+            elif a[0] in ("str", "num", "fig") and mode != "val":
+                data = a[1] if a[0] != "num" else str(abs(a[1])).encode()
+                m, n = Mem(self.lit(data), 0), len(data)
+            else:
+                t = self.temp(18)
+                self.assign(t, self.lower(a))
+                m, n = self.addr(t, pool)[0], 8
+            size = (n + 15) & ~15
+            room += size
+            self.lea(m, "rsi")
+            self.e("subq $%d, %%rsp" % size)
+            self.e("movq %rsp, %rdi")
+            self.e("movq %%rdi, ARGV+%d(%%rip)" % (8 * k))
+            self.e("movl $%d, %%ecx" % n)
+            self.e("rep movsb")
+        for k in range(len(st["args"]), self.most_args):
+            self.e("movq $0, ARGV+%d(%%rip)" % (8 * k))
+        if any(p.returning for p in self.programs):
+            if st["ret"] and callee is not None and callee.returning is not None:
+                a, b = st["ret"]["item"], callee.returning
+                if (a.kind, a.enc, a.size, a.signed, a.scale) != (b.kind, b.enc, b.size, b.signed, b.scale):
+                    raise self.err("RETURNING %s and the %s of %s are not alike" % (
+                        a.name, b.name, callee.program_id))
+                self.lea(self.addr(st["ret"], self.mkpool())[0], "rax")
+            else:
+                self.e("leaq ARGR(%rip), %rax")
+            self.e("movq %%rax, ARGV+%d(%%rip)" % (8 * self.most_args))
+        if callee is not None:
+            self.e("call _cob_prog%d" % known[0])
+        elif st["name"][0] == "ref":
+            for k in known:
+                on = self.new("on")
+                self.jump(("rel", "=", st["name"], ("str", names[k].encode())), False, on)
+                self.e("call _cob_prog%d" % k)
+                self.e("jmp %s" % there)
+                self.label(on)
+        if callee is None:
+            if room:
+                self.e("addq $%d, %%rsp" % room)
+            done = self.new("on")
+            if st["except"] is not None:
+                self.gen_stmts(st["except"])
+                self.e("jmp %s" % done)
+            else:
+                self.helpers.add("nocall")
+                self.e("jmp _cob_nocall")
+            self.label(there)
+        if room:
+            self.e("addq $%d, %%rsp" % room)
+        if st["ret"] and (callee is None or callee.returning is None):
+            code = self.shared.get("RETURN-CODE")
+            self.g_compute({"op": "compute", "dst": [st["ret"]], "expr": ("num", 0) if code is None else (
+                "ref", {"item": code, "subs": [], "rs": None, "rl": None})})
+        self.gen_stmts(st["noexcept"] or [])
+        if callee is None:
+            self.label(done)
+
+    def g_cancel(self, st):
+        for name in st["names"]:
+            for p in self.programs[1:]:
+                if p.program_id == name:
+                    self.reset(p)
+
+    def g_set_pointer(self, st):
+        pool = self.mkpool()
+        kind, what = st["src"]
+        if kind == "of":
+            self.lea(self.addr(what, pool)[0], "rax")
+        elif kind == "pointer":
+            self.e("movq %s, %%rax" % self.addr(what, pool)[0])
+        else:
+            self.e("xorl %eax, %eax")
+        for kind, what in st["to"]:
+            if kind == "of":
+                self.e("movq %%rax, %s" % self.pointer(what["item"]))
+            else:
+                self.e("movq %%rax, %s" % self.addr(what, self.mkpool())[0])
+
+
 # ---------------------------------------------------------------------------
 # code generation: expressions, statements, control flow
 # ---------------------------------------------------------------------------
 
-class Gen(Numbers, Text):
-    def __init__(self, parser, ws_size, image, opts=None):
+class Gen(Numbers, Text, Files, Programs):
+    def __init__(self, whole, ws_size, image, opts=None):
         self.opts = opts or {}
-        self.p = parser
+        self.programs = whole.programs
+        self.p = whole.programs[0]
+        self.shared = self.p.shared
+        self.most_args = max([len(p.using) for p in self.programs] + [
+            len(st["args"]) for _, stmts, _, _ in whole.paras for st in walk_statements(stmts or [])
+            if st["op"] == "invoke"])
+        self.file_blocks = []
+        self.relative = False
+        self.sorts = []
+        self.leave = None
         self.ws_size = ws_size
         self.image = image
         self.out = []
@@ -5648,9 +8265,11 @@ class Gen(Numbers, Text):
         self.cold = []  # code that rarely runs, put behind the paragraph
         self.inspect_room = 0
         self.labels = {}  # paragraph -> its label
+        self.taken = set()  # the labels of the programs before
         # only programs with decimal numbers get the optimizations that change
         # the code of the binary-only programs cobasm began with
-        self.modern = any(it.kind in ("num", "edited", "aedited") for it in parser.items)
+        self.modern = any(it.kind in ("num", "edited", "aedited") for it in whole.items) or \
+            len(self.programs) > 1
 
     def mkpool(self, regs=None):
         busy = set(self.pinned.values())
@@ -5721,12 +8340,23 @@ class Gen(Numbers, Text):
         if k == "ref":
             return e[1]["item"].kind in ("bin", "num") and e[1]["rs"] is None
         if k == "func":
-            return e[1] not in ("UPPER-CASE", "LOWER-CASE", "REVERSE")
+            return e[1] not in self.TEXT_FUNCTIONS
         return k in ("neg", "bin", "dec", "length", "int")
 
     # --- addressing
     def addr(self, ref, pool):
         """The Mem of a reference and its length: ('c', n) or ('r', reg64)."""
+        m, ln = self.address(ref, pool)
+        if ref["item"].sym or "at" in ref:
+            return m, ln
+        # a record that is wherever its pointer says
+        r = pool.take()
+        self.e("movq %s, %%%s" % (self.pointer(ref["item"]), r))
+        if m.base:
+            self.e("addq %%%s, %%%s" % (m.base, r))
+        return Mem("", m.disp, r, m.index, m.scale), ln
+
+    def address(self, ref, pool):
         it = ref["item"]
         self.line = ref.get("line", self.line)
         if "at" in ref:
@@ -6974,7 +9604,9 @@ class Gen(Numbers, Text):
 
     # --- loops keep their counters in registers
     PIN_REGS = ["r12", "r13", "r14", "r15", "rbx", "rbp"]
-    LEAVES = {"call", "exit_para", "stop", "goto", "exit_section", "next_sentence"}
+    LEAVES = {"call", "exit_para", "stop", "goto", "exit_section", "next_sentence", "invoke",
+              "goback", "sort_file"}
+    GONE = {"call", "stop", "goto", "invoke", "goback", "sort_file"}
 
     def pin_loop(self, st, leaves=None):
         """Put the loop's binary 01-level items in registers while it runs.
@@ -6993,14 +9625,14 @@ class Gen(Numbers, Text):
                 if op == "inlined":
                     # EXIT PARAGRAPH stays inside
                     for y in walk_statements(x["body"]):
-                        if y["op"] in ("call", "stop", "goto") or y.get("target"):
+                        if y["op"] in self.GONE or performs(y):
                             ok[0] = False
                     keep = ok[0]
                     walk(x["body"])
                     ok[0] = keep
                     return
                 if op in (self.LEAVES if leaves is None else leaves) or \
-                        (op == "perform" and x.get("target")):
+                        (op in ("perform", "io", "sort_file") and performs(x)):
                     ok[0] = False
                 for key in ("dst", "var", "rem", "w"):
                     t = x.get(key)
@@ -7069,7 +9701,7 @@ class Gen(Numbers, Text):
     def para_label(self, name):
         if name not in self.labels:
             lab = "P_" + re.sub(r"[^A-Za-z0-9_]", "_", name)
-            while lab in self.labels.values():
+            while lab in self.labels.values() or lab in self.taken:
                 lab += "_"
             self.labels[name] = lab
         return self.labels[name]
@@ -7184,8 +9816,8 @@ class Gen(Numbers, Text):
         sb = self.alnum_src(b, pool)
         if sa[0] == "lit" and sb[0] == "lit":
             n = max(len(sa[1]) or 1, len(sb[1]) or 1)
-            x = self.lit_fill(sa[1], sa[2] or sa[1][:1], n)
-            y = self.lit_fill(sb[1], sb[2] or sb[1][:1], n)
+            x = self.lit_fill(sa[1], sa[2], n)
+            y = self.lit_fill(sb[1], sb[2], n)
             if self.static_true(op, x, y):
                 self.e("jmp %s" % target)
             return
@@ -7300,19 +9932,47 @@ class Gen(Numbers, Text):
 
     # --- the program
     def generate(self):
-        p = self.p
-        self.linear = p.uses_goto or any(
-            st["op"] == "exit_section" for _, stmts, _, _ in p.paras for st in walk_statements(stmts or []))
-        self.ends_at = {}
-        self.section_end = self.sentence_end = None
-        live = self.inline_paragraphs() if self.modern and not self.linear else None
         self.e(".text")
         self.out.append(".globl _start")
         self.label("_start")
-        self.emit_init()
+        for n, p in enumerate(self.programs):
+            self.program(p, n)
+        self.emit_helpers()
+        if self.file_blocks:
+            self.out += FILE_HELPERS.split("\n")
+            if self.relative:
+                self.out += RELATIVE_HELPERS.split("\n")
+            self.ro += FILE_DATA.split("\n")
+            self.ro.append("FILES:\t.quad %s" % ", ".join([f.label for f in self.file_blocks] + ["0"]))
+        if self.sorts:
+            self.out += SORT_HELPERS.split("\n")
+            self.ro.append("SNOMEM:\t.ascii \"cobasm: error: out of memory\"")
+        tail = ["", ".section .rodata", ".balign 16"] + self.ro
+        tail += ["", ".bss", ".balign 64", "WS:\t.skip %d" % self.ws_size,
+                 ".balign 64", "HID:\t.skip %d" % max(8, self.hidden),
+                 "DBUF:\t.skip 4096", "DLEN:\t.skip 8",
+                 *self.room(),
+                 "", '.section .note.GNU-stack,"",@progbits', ""]
+        return "\n".join(self.out + tail)
+
+    def program(self, p, n):
+        self.p = p
+        self.linear = p.uses_goto or any(
+            st["op"] == "exit_section" for _, stmts, _, _ in p.paras for st in walk_statements(stmts or []))
+        self.ends_at = {}
+        self.taken |= set(self.labels.values())
+        self.labels = {}
+        self.section_end = self.sentence_end = None
+        live = self.inline_paragraphs() if self.modern and not self.linear else None
+        if n:
+            self.out.append("")
+            self.out.append("# program %s" % p.program_id)
+            self.prologue(p, n)
+        else:
+            self.emit_init()
         order = []
         sections = {}
-        for name, stmts, line, section in p.paras:
+        for k, (name, stmts, line, section) in enumerate(p.paras):
             if stmts is None:
                 sections[name] = []
                 order.append(("S", name))
@@ -7320,25 +9980,21 @@ class Gen(Numbers, Text):
                 sections[section].append(name)
             else:
                 order.append(("P", name))
+            if k < p.first:
+                order = []  # the DECLARATIVES wait for an error
         if self.linear:
             self.e("pushq $0")
             self.e("pushq $0")
-            for name, stmts, line, section in p.paras[:1]:
+            for name, stmts, line, section in p.paras[p.first:p.first + 1]:
                 self.e("jmp %s" % self.para_label(name))
             order = []
         for kind, name in order:
             if live is None or name in live[0]:
                 self.e("call %s" % self.para_label(name))
-        self.label("_cob_exit")
-        if "RETURN-CODE" in p.names:
-            self.e("movl %s, %%edi" % Mem("WS", p.names["RETURN-CODE"][0].offset))
+        if n:
+            self.epilogue(n)
         else:
-            self.e("xorl %edi, %edi")
-        if self.modern or self.linear or any(
-                "code" in st for _, stmts, _, _ in p.paras for st in walk_statements(stmts or [])):
-            self.label("_cob_leave")
-        self.e("movl $231, %eax")
-        self.e("syscall")
+            self.program_end()
         if self.linear:
             self.lay_out_in_line()
             sections = {}
@@ -7357,21 +10013,34 @@ class Gen(Numbers, Text):
             self.line = line
             # a paragraph that calls nothing keeps its counters in registers;
             # EXIT PARAGRAPH reaches the store-back at its end, STOP RUN needs none
-            pins = self.pin_loop({"op": "para", "body": stmts}, leaves={"call"})
+            pins = self.pin_loop({"op": "para", "body": stmts}, leaves={"call", "invoke", "goback", "sort_file"})
             self.gen_stmts(stmts)
             self.label(self.para_end)
             self.unpin(pins)
             self.e("ret")
             self.out += self.cold
             self.cold = []
-        self.emit_helpers()
-        tail = ["", ".section .rodata", ".balign 16"] + self.ro
-        tail += ["", ".bss", ".balign 64", "WS:\t.skip %d" % self.ws_size,
-                 ".balign 64", "HID:\t.skip %d" % max(8, self.hidden),
-                 "DBUF:\t.skip 4096", "DLEN:\t.skip 8",
-                 *self.room(),
-                 "", '.section .note.GNU-stack,"",@progbits', ""]
-        return "\n".join(self.out + tail)
+        if n:
+            self.end_program(n)
+
+    def program_end(self):
+        self.label("_cob_exit")
+        if "RETURN-CODE" in self.shared:
+            self.e("movl %s, %%edi" % Mem("WS", self.shared["RETURN-CODE"].offset))
+        else:
+            self.e("xorl %edi, %edi")
+        paras = [stmts or [] for p in self.programs for _, stmts, _, _ in p.paras]
+        ops = set(st["op"] for stmts in paras for st in walk_statements(stmts))
+        if self.modern or self.linear or ops & {"io", "sort_file", "sort_table"} or any(
+                "code" in st for stmts in paras for st in walk_statements(stmts)):
+            self.label("_cob_leave")
+        if any(st["op"] == "io" or st["op"] == "sort_file" and st["using"] + st["giving"]
+               for stmts in paras for st in walk_statements(stmts)):
+            self.e("pushq %rdi")
+            self.e("call _cob_fcloseall")
+            self.e("popq %rdi")
+        self.e("movl $231, %eax")
+        self.e("syscall")
 
     def lay_out_in_line(self):
         """GO TO and PERFORM THRU: the paragraphs follow each other, and the
@@ -7384,8 +10053,8 @@ class Gen(Numbers, Text):
         for sec, k in last.items():
             ends.setdefault(k, []).append(sec)
         for st in [st for x in p.paras for st in walk_statements(x[1] or [])]:
-            if st["op"] == "perform" and st.get("target"):
-                self.return_at(st.get("thru") or st["target"])
+            for _, thru in performs(st):
+                self.return_at(thru)
         labels = {name: self.new("secend") for name, stmts, _, _ in p.paras if stmts is None}
         for k, (name, stmts, line, section) in enumerate(p.paras):
             self.out.append("")
@@ -7413,7 +10082,7 @@ class Gen(Numbers, Text):
                     self.e("jne %s" % on)
                     self.e("ret")
                     self.label(on)
-        self.e("jmp _cob_exit")
+        self.e("jmp %s" % (self.leave if self.p.main else "_cob_exit"))
         self.out += self.cold
         self.cold = []
 
@@ -7424,11 +10093,11 @@ class Gen(Numbers, Text):
         paras = {name: stmts for name, stmts, _, _ in p.paras}
         in_section = {name: sec for name, _, _, sec in p.paras}
         first = []
-        for name, stmts, _, section in p.paras:
+        for name, stmts, _, section in p.paras[p.first:]:
             top = section if section in paras and paras.get(section, 0) is None else name
             if top not in first:
                 first.append(top)
-            if stmts and stmts[-1]["op"] == "stop":
+            if stmts and stmts[-1]["op"] in ("stop", "goback"):
                 break
         sites = {}
         for stmts in paras.values():
@@ -7439,8 +10108,7 @@ class Gen(Numbers, Text):
         def calls(name, seen):
             """Does the paragraph get back to itself?"""
             for st in walk_statements(paras[name] or []):
-                t = st.get("target")
-                if t:
+                for t, _ in performs(st):
                     if t in seen or paras.get(t, 0) is None or calls(t, seen | {t}):
                         return True
             return False
@@ -7466,8 +10134,8 @@ class Gen(Numbers, Text):
                     if sec == name and paras[n] is not None:
                         reach(n)
             for st in walk_statements(paras[name] or []):
-                if st.get("target"):
-                    reach(st["target"])
+                for t, _ in performs(st):
+                    reach(t)
         for name in first:
             reach(name)
         return first, need
@@ -7538,6 +10206,14 @@ class Gen(Numbers, Text):
         out = []
         if "string" in h:
             out += ["SBASE:\t.skip 8", "SDST:\t.skip 8", "SEND:\t.skip 8", "SOVR:\t.skip 8"]
+        if self.file_blocks:
+            out += ["FNAME:\t.skip 4200", ".balign 64"]
+            out += ["%s:\t.skip 65728" % f.label for f in self.file_blocks]
+        if self.sorts:
+            out += ["%s:\t.skip 8" % x for x in ("SREC", "SLEN", "SROOM", "SPTR", "SPLEN", "SCMP", "SA",
+                                                 "SB", "SLEFT", "SNEXT")]
+        if len(self.programs) > 1:
+            out += ["ARGV:\t.skip %d" % (8 * self.most_args + 8), "ARGR:\t.skip 4096"]
         if self.inspect_room:
             out += ["ICOPY:\t.skip %d" % (self.inspect_room + 16),
                     "IMARK:\t.skip %d" % (self.inspect_room + 16)]
@@ -7744,15 +10420,63 @@ _cob_dnum:
 # driver
 # ---------------------------------------------------------------------------
 
-def compile_source(text, free=False, opts=None):
-    lines = read_source(text, free)
-    toks = tokenize(lines)
-    p = Parser(toks)
-    p.parse()
-    size, image = finish_items(p)
-    find_constants(p, image)
-    g = Gen(p, size, image, opts)
-    return g.generate()
+class Whole:
+    """All programs of a source, laid out together"""
+
+    def __init__(self, programs):
+        self.programs = programs
+        self.records = [r for p in programs for r in p.records]
+        self.items = [it for p in programs for it in p.items]
+        self.paras = [x for p in programs for x in p.paras]
+        self.files = [f for p in programs for f in p.files.values()]
+
+
+def find_recursion(programs):
+    """Programs that may be running already when they are called"""
+    calls = {}
+    names = [p.program_id for p in programs]
+    for p in programs:
+        out = calls[p.program_id] = set()
+        for _, stmts, _, _ in p.paras:
+            for st in walk_statements(stmts or []):
+                if st["op"] == "invoke":
+                    out |= {st["name"][1].decode("latin-1").upper()} if st["name"][0] == "str" else \
+                        set(names[1:])
+    for p in programs:
+        seen, todo = set(), list(calls[p.program_id])
+        while todo:
+            n = todo.pop()
+            if n not in seen:
+                seen.add(n)
+                todo += calls.get(n, ())
+        p.recursive = p.program_id in seen
+
+
+def compile_source(text, free=False, opts=None, folders=("",)):
+    opts = opts or {}
+    directives = Directives({k.upper(): v for k, v in opts.get("define", {}).items()})
+    toks = tokenize(read_source(text, free, directives))
+    toks = Library(list(folders), free, directives).expand(toks)
+    parts = programs(toks)
+    names = []
+    for part in parts:
+        for k, t in enumerate(part):
+            if t.is_("PROGRAM-ID"):
+                t = part[k + 2] if part[k + 1].is_(".") else part[k + 1]
+                names.append(t.val.decode("latin-1").upper() if t.kind == "str" else t.val)
+                break
+    done = []
+    for part in parts:
+        p = Parser(part, done[0] if done else None, names[1:])
+        p.parse()
+        done.append(p)
+    if len(set(names)) < len(names):
+        raise CobolError("two programs have the same name")
+    find_recursion(done)
+    whole = Whole(done)
+    size, image = finish_items(whole)
+    find_constants(whole, image)
+    return Gen(whole, size, image, opts).generate()
 
 
 def main(argv=None):
@@ -7761,17 +10485,27 @@ def main(argv=None):
     ap.add_argument("-o", dest="output")
     ap.add_argument("-S", action="store_true", help="write the assembly and stop")
     ap.add_argument("--free", action="store_true", help="free-format source")
+    ap.add_argument("-I", action="append", default=[], metavar="DIR",
+                    help="look for copybooks here too")
+    ap.add_argument("-D", action="append", default=[], metavar="NAME[=VALUE]",
+                    help="a constant for >>IF")
     ap.add_argument("--epoll-spin", type=int, default=0, metavar="N",
                     help="CALL \"epoll_wait\" polls up to N times before it sleeps (default 0)")
     ap.add_argument("--version", action="version", version="cobasm " + __version__)
     a = ap.parse_args(argv)
     with open(a.source, encoding="latin-1") as f:
         text = f.read()
+    define = {}
+    for d in a.D:
+        name, _, value = d.partition("=")
+        define[name] = int(value) if re.fullmatch(r"-?\d+", value) else value or 1
     try:
-        asm = compile_source(text, a.free, {"epoll_spin": a.epoll_spin})
+        asm = compile_source(text, a.free, {"epoll_spin": a.epoll_spin, "define": define},
+                             [os.path.dirname(a.source)] + a.I)
     except CobolError as ex:
         where = ":%d" % ex.line if ex.line else ""
-        print("%s%s: error: %s" % (a.source, where, ex), file=sys.stderr)
+        print("%s%s: error: %s" % (getattr(ex.line, "file", None) or a.source, where, ex),
+              file=sys.stderr)
         return 1
     base = os.path.splitext(os.path.basename(a.source))[0]
     if a.S:
