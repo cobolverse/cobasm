@@ -138,6 +138,9 @@ When a program prints something else than with GnuCOBOL,
 [cobreduce](https://github.com/cobolverse/cobreduce) makes it small:
 `cobreduce.py tests/differs.sh prog.cbl -o small.cbl`.
 
+`integrations/` has what the other cobolverse repositories need to use cobasm, until this one is
+public.
+
 The pot is also tested in the entry's repository, `cobolverse/http-arena-cobasm`: the
 hackathon's validator (437 of 437 checks) and 22,060 answers identical byte for byte to the
 GnuCOBOL build, over six random seeds and pipelined requests.
