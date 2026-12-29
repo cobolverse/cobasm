@@ -519,6 +519,8 @@ class Parser:
         self.conds = {}  # name -> [CondName]
         self.paras = []  # [(name, [stmts], line, section)]
         self.para_names = set()
+        self.para_homes = {}  # paragraph -> the sections that have one of that name
+        self.section = None
         self.program_id = "PROGRAM"
         self.classes = {}  # SPECIAL-NAMES CLASS name -> set of byte values
         self.mnemonics = {}  # SPECIAL-NAMES device names
@@ -826,12 +828,17 @@ class Parser:
     def parse_procedure(self):
         # paragraph names first, so PERFORM can tell them from statements
         prev = "."
+        where = None
         for k, tok in enumerate(self.t[self.i:]):
             j = self.i + k
             nxt = self.t[j + 1] if j + 1 < len(self.t) else None
             if prev == "." and tok.kind == "word" and tok.val not in VERBS and nxt is not None \
                     and (nxt.is_(".") or nxt.is_("SECTION")):
                 self.para_names.add(tok.val)
+                if nxt.is_("SECTION"):
+                    where = tok.val
+                else:
+                    self.para_homes.setdefault(tok.val, []).append(where)
             prev = tok.val if tok.kind == "punct" else None
         section = None
         cur = None
@@ -842,16 +849,18 @@ class Parser:
                 self.next()
                 if self.accept("SECTION"):
                     self.expect(".")
-                    section = tok.val
+                    section = self.section = tok.val
                     self.paras.append([tok.val, None, tok.line, section])
                     cur = None
                     continue
                 self.expect(".")
-                cur = [tok.val, [], tok.line, section]
+                cur = [self.para_key(tok.val, section), [], tok.line, section]
                 self.paras.append(cur)
                 continue
             if cur is None:
-                cur = ["(main)", [], tok.line, section]
+                name = "(main)" if not any(x[0] == "(main)" for x in self.paras) else \
+                    "(main) OF " + section
+                cur = [name, [], tok.line, section]
                 self.paras.append(cur)
             self.next_sentence = False
             stmts = self.statements(set())
@@ -863,6 +872,29 @@ class Parser:
             elif self.peek().kind != "eof" and not (self.peek().kind == "word"
                                                     and self.peek().val in self.para_names):
                 raise self.err("unexpected %r" % self.peek().raw)
+
+    def para_key(self, name, section):
+        """Two sections may each have a paragraph of the same name."""
+        if len(self.para_homes.get(name, ())) > 1:
+            return "%s OF %s" % (name, section)
+        return name
+
+    def para_name(self):
+        """The paragraph or section that a PERFORM or a GO TO names"""
+        tok = self.next()
+        if tok.val not in self.para_names:
+            raise CobolError("no paragraph %s" % tok.raw, tok.line)
+        homes = self.para_homes.get(tok.val, [])
+        if self.accept("OF", "IN"):
+            home = self.next().val
+            if home not in homes:
+                raise CobolError("no paragraph %s in %s" % (tok.raw, home), tok.line)
+            return self.para_key(tok.val, home)
+        if len(homes) > 1:
+            if self.section not in homes:
+                raise CobolError("%s is in more than one section; say OF which" % tok.raw, tok.line)
+            return self.para_key(tok.val, self.section)
+        return tok.val
 
     def statements(self, stops):
         out = []
@@ -1463,15 +1495,10 @@ class Parser:
     def st_PERFORM(self):
         target = None
         if self.peek().kind == "word" and self.peek().val in self.para_names:
-            target = self.next().val
-            while self.accept("OF", "IN"):
-                self.next()
+            target = self.para_name()
         st = {"op": "perform", "target": target, "kind": "once"}
         if target is not None and self.accept("THRU", "THROUGH"):
-            tok = self.next()
-            if tok.val not in self.para_names:
-                raise CobolError("PERFORM THRU: no paragraph %s" % tok.raw, tok.line)
-            st["thru"] = tok.val
+            st["thru"] = self.para_name()
             self.uses_goto = True
         test_after = False
         if self.accept("WITH"):
@@ -1570,9 +1597,7 @@ class Parser:
         self.uses_goto = True
         names = []
         while self.peek().kind == "word" and self.peek().val in self.para_names:
-            names.append(self.next().val)
-            while self.accept("OF", "IN"):
-                self.next()
+            names.append(self.para_name())
         if not names:
             raise self.err("GO TO: no paragraph %s" % self.peek().raw)
         if self.accept("DEPENDING"):
@@ -2407,9 +2432,9 @@ class Frac:
 
     GnuCOBOL cuts a quotient at 38 digits and goes on, so 1 / 3 * 3 is a hair
     less than 1. That shows only when the exact value lies on the boundary
-    between two results. inexact is None or (terms, scaled): a term is the sign
-    of a quotient in the value and its two sides, (sign, a, b); scaled says that
-    a term was multiplied. One quotient that wasn't can't land on a boundary
+    between two results. inexact is None or (terms, scaled): a term is (signs, a,
+    b), a quotient a / b in the value and numbers whose signs multiply to the
+    sign it has there; scaled says that a term was multiplied. One quotient that wasn't can't land on a boundary
     unless it ends there, and then nothing was cut."""
     __slots__ = ("n", "d", "dd", "inexact")
 
@@ -2457,7 +2482,7 @@ class Numbers:
             x = self.lower(e[1])
             ix = x.inexact
             if ix:
-                ix = [(ineg(s), p, q) for s, p, q in ix[0]], ix[1]
+                ix = [(s + (ic(-1),), p, q) for s, p, q in ix[0]], ix[1]
             return Frac(ineg(x.n), x.d, x.dd, ix)
         if k == "bin":
             op = e[1]
@@ -2485,29 +2510,31 @@ class Numbers:
         raise self.err("not a number")
 
     @staticmethod
-    def one_sign(terms):
-        return all(t[0].lo >= 0 for t in terms) or all(t[0].hi <= 0 for t in terms)
+    def sign_range(signs):
+        lo = hi = 1
+        for x in signs:
+            a, b = (x.lo > 0) - (x.lo < 0), (x.hi > 0) - (x.hi < 0)
+            ends = (lo * a, lo * b, hi * a, hi * b)
+            lo, hi = min(ends), max(ends)
+        return lo, hi
 
-    def scaled(self, ix, by):
-        """The terms of a quotient after a multiplication by `by`."""
-        terms, was = ix
-        if by.k == "c" and by.a == 0:
-            return None
-        if len(terms) > 1 and not self.one_sign(terms):
-            raise self.err("a product with a difference of quotients is not supported; "
-                           "compute it in steps")
-        if by.k == "c" and by.a == 1:
-            return ix
-        return [(imul(s, by if by.k != "c" else ic(1 if by.a > 0 else -1)), x, y)
-                for s, x, y in terms], True
+    def scaled(self, f, by):
+        """The terms of the quotients in f after a multiplication by `by`."""
+        terms, was = f.inexact
+        if by.n.k == "c" and by.dd is None:
+            if by.n.a == 0:
+                return None
+            if by.n.a == 1 and by.d == 1:
+                return f.inexact
+        return [(s + (by.n,) + ((by.dd,) if by.dd else ()), x, y) for s, x, y in terms], True
 
     def f_mul(self, a, b):
         ix = None
-        if a.inexact and b.inexact:
-            raise self.err("a product of two quotients is not supported; compute it in steps")
-        for x, y in ((a, b), (b, a)):
-            if x.inexact:
-                ix = self.scaled(x.inexact, y.n)
+        if a.inexact:
+            ix = self.scaled(a, b)
+        if b.inexact:
+            iy = self.scaled(b, a)
+            ix = (ix[0] + iy[0], True) if ix and iy else ix or iy
         dd = imul(a.dd, b.dd) if a.dd and b.dd else a.dd or b.dd
         return self.reduce(Frac(imul(a.n, b.n), a.d * b.d, dd, ix))
 
@@ -2531,20 +2558,18 @@ class Numbers:
             f = self.reduce(Frac(imul(a.n, ic(-b.d if flip else b.d)), a.d * abs(b.n.a), a.dd))
             if a.inexact:
                 terms, was = a.inexact
-                f.inexact = ([(ineg(s) if flip else s, x, imul(y, ic(abs(b.n.a))) if not was else y)
+                f.inexact = ([(s + (ic(-1),) if flip else s, x, imul(y, ic(abs(b.n.a))) if not was else y)
                               for s, x, y in terms], was)
-            elif f.dd is None and not ends(f.d) and f.n.k != "c":
-                f.inexact = ([(f.n, f.n, ic(f.d))], False)
             elif f.dd is None and not ends(f.d):
-                f.inexact = ([(ic(1 if f.n.a > 0 else -1), f.n, ic(f.d))], False)
+                f.inexact = ([((f.n,), f.n, ic(f.d))], False)
             return f
         f = self.reduce(Frac(imul(a.n, ic(b.d)), a.d))
         f.dd = imul(a.dd, b.n) if a.dd else b.n
         if a.inexact:
             terms, was = a.inexact
-            f.inexact = ([(imul(s, b.n), x, y if was else imul(y, b.n)) for s, x, y in terms], was)
+            f.inexact = ([(s + (b.n,), x, y if was else imul(y, b.n)) for s, x, y in terms], was)
         else:
-            f.inexact = ([(imul(f.n, b.n), f.n, imul(b.n, ic(f.d)))], False)
+            f.inexact = ([((f.n, b.n), f.n, imul(b.n, ic(f.d)))], False)
         return f
 
     def f_add(self, a, b, minus):
@@ -2561,12 +2586,10 @@ class Numbers:
                 dd = imul(a.dd, b.dd)
         ia, ib = a.inexact, b.inexact
         if ib and minus:
-            ib = [(ineg(s), p, q) for s, p, q in ib[0]], ib[1]
+            ib = [(s + (ic(-1),), p, q) for s, p, q in ib[0]], ib[1]
         ix = ia or ib
         if ia and ib:
             ix = ia[0] + ib[0], ia[1] or ib[1]
-            if (ix[1] or len(ix[0]) > 2) and not self.one_sign(ix[0]):
-                raise self.err("this sum of quotients is not supported; compute it in steps")
         return self.reduce(Frac(isub(x, y) if minus else iadd(x, y), lcm, dd, ix))
 
     def is_plain(self, x):
@@ -3015,8 +3038,8 @@ class Numbers:
             q -= 1 if n > 0 else -1
         if inexact and m % d == 0 and q and (inexact[1] or len(inexact[0]) > 1):
             terms = inexact[0]
-            if any(x.a * 10 ** 38 % y.a for _, x, y in terms) and \
-                    all(s.a and (s.a > 0) == (q > 0) for s, _, _ in terms):
+            signs = [self.sign_range(s)[0] for s, x, y in terms if x.a * 10 ** 38 % y.a]
+            if signs and all(s and (s > 0) == (q > 0) for s in signs):
                 q -= 1 if q > 0 else -1
         return q
 
@@ -3151,7 +3174,7 @@ class Numbers:
                     self.op64("addq", ("imm", up), r, pool)
                     self.label(over)
             self.div_const(r, d, n.lo + down, n.hi + up, pool)
-        if not it.signed and lo < 0:
+        if not it.signed and lo < 0 and not ref.get("wraps"):
             back, neg = self.new("ok"), self.new("neg")
             self.e("testq %%%s, %%%s" % (r, r))
             self.e("js %s" % neg)
@@ -3250,17 +3273,16 @@ class Numbers:
         """rdx:rax lies on a boundary: one less when a quotient in it was cut."""
         self.push("rdx")
         self.push("rax")
-        back, cut = self.new("end"), self.new("cut")
-        for sign, _, _ in terms:
-            self.g128(sign)
-            self.e("orq %rdx, %rax")
-            self.e("je %s" % back)
-            self.e("xorq 8(%rsp), %rdx")
-            self.e("js %s" % back)
-        for _, a, b in terms:
+        back, cut, gone = self.new("end"), self.new("cut"), self.new("zero")
+        seen = None
+        if len(terms) > 1:
+            seen = self.hidden_slot(8)
+            self.e("movq $0, %s" % seen)
+        for signs, a, b in terms:
             if b.wide:
                 raise self.err("this quotient is too long to be part of a product; "
                                "compute it in steps")
+            whole = self.new("ends")
             self.g128(b)
             self.push("rdx")
             self.push("rax")
@@ -3271,6 +3293,23 @@ class Numbers:
             self.helpers.add("div128")
             self.e("call _cob_ends")
             self.e("testq %rdx, %rdx")
+            self.e("je %s" % whole)
+            # it was cut: which way does that pull the value?
+            self.push("rax")
+            self.e("movq 16(%rsp), %rdx")
+            self.e("movq %rdx, (%rsp)")
+            for x in signs:
+                self.g128(x)
+                self.e("orq %rdx, %rax")
+                self.e("je %s" % gone)
+                self.e("xorq %rdx, (%rsp)")
+            self.pop("rdx")
+            self.e("testq %rdx, %rdx")
+            self.e("js %s" % back)
+            self.e("movq $1, %s" % seen if seen else "jmp %s" % cut)
+            self.label(whole)
+        if seen:
+            self.e("cmpq $0, %s" % seen)
             self.e("jne %s" % cut)
         self.e("jmp %s" % back)
         self.label(cut)
@@ -3282,6 +3321,8 @@ class Numbers:
         self.e("movq %rdx, %rcx")
         self.step_to_zero("rcx")
         self.e("jmp %s" % done)
+        self.label(gone)
+        self.pop(None)
         self.label(back)
         self.pop("rax")
         self.pop("rdx")
@@ -3386,6 +3427,8 @@ class Numbers:
                 shared = self.keep_operands(shared, st["dst"])
             for dst in st["dst"]:
                 me = ("ref", {k: v for k, v in dst.items() if k != "round"})
+                if op == "add" and dst["item"].kind == "bin" and not check:
+                    dst["wraps"] = True  # as adding to the register would
                 if op == "compute":
                     exprs.append(shared)
                 elif op == "add":
@@ -5529,6 +5572,7 @@ class Gen(Numbers, Text):
         self.pinned = {}  # Item -> register that holds it inside a loop
         self.cold = []  # code that rarely runs, put behind the paragraph
         self.inspect_room = 0
+        self.labels = {}  # paragraph -> its label
         # only programs with decimal numbers get the optimizations that change
         # the code of the binary-only programs cobasm began with
         self.modern = any(it.kind in ("num", "edited", "aedited") for it in parser.items)
@@ -6248,13 +6292,13 @@ class Gen(Numbers, Text):
 
     def display_number(self, ref):
         it = ref["item"]
-        n = it.digits
-        if it.enc in ("comp", "comp5") and it.enc == "comp5":
-            n = max(n, {2: 5, 4: 10}.get(it.size, n)) if it.sym == "WS" else n
+        n, scale = it.digits, it.scale
+        if it.enc == "comp5" and it.sym == "WS":
+            n, scale = DISPLAY_DIGITS[it.size], 0  # GnuCOBOL shows the integer in it
         if it.const is not None and not ref["subs"]:
             text = "%0*d" % (n, abs(it.const))
-            if it.scale:
-                text = text[:-it.scale] + "." + text[-it.scale:]
+            if scale:
+                text = text[:-scale] + "." + text[-scale:]
             if it.signed:
                 sign = "-" if it.const < 0 else "+"
                 text = text + sign if it.sign_sep and not it.sign_lead else sign + text
@@ -6262,14 +6306,82 @@ class Gen(Numbers, Text):
             self.e("movl $%d, %%ecx" % len(text))
             self.e("call _cob_dput")
             return
+        if it.raw and it.enc == "disp":
+            self.display_bytes(ref)
+            return
         v = self.load_number(ref, self.mkpool())
         self.set_reg("rax", v)
         self.e("movl $%d, %%ecx" % n)
-        self.set_reg("r8", ("imm", it.scale))
+        self.set_reg("r8", ("imm", scale))
         self.set_reg("rdx", ("imm", 0 if not it.signed else
                              2 if it.sign_sep and not it.sign_lead else 1))
         self.helpers.add("dfix")
         self.e("call _cob_dfix")
+
+    def display_bytes(self, ref):
+        """DISPLAY of PIC 9 storage shows its bytes, valid digits or not."""
+        it = ref["item"]
+        n = it.pdigits
+        pool = self.mkpool()
+        m, _ = self.addr(ref, pool)
+        sep_lead = it.sign_sep and it.sign_lead
+        if not it.signed and not it.scale:
+            self.lea(m, "rsi")
+            self.e("movl $%d, %%ecx" % n)
+            self.e("call _cob_dput")
+            return
+        buf = self.buffer(n + 3)
+        first = m.at(1) if sep_lead else m
+        whole = n - it.scale
+        at = 1
+        if whole:
+            self.copy_bytes(buf.at(1), first, whole, pool)
+            at += whole
+        if it.scale:
+            self.e("movb $46, %s" % buf.at(at))
+            self.copy_bytes(buf.at(at + 1), first.at(whole), it.scale, pool)
+            at += 1 + it.scale
+        start = 1
+        if it.signed:
+            trail = it.sign_sep and not it.sign_lead
+            to = buf.at(at) if trail else buf
+            if it.sign_sep:
+                self.e("movb %s, %%al" % (m if sep_lead else m.at(n)))
+                minus = self.new("neg")
+                self.e("cmpb $45, %al")
+                self.e("je %s" % minus)
+                self.e("movb $43, %al")
+                self.label(minus)
+            else:
+                # the sign is in a digit: p to y are -0 to -9
+                k = 1 if it.sign_lead else at - 1
+                if it.sign_lead and not whole:
+                    k = 2
+                pos, fine = self.new("pos"), self.new("ok")
+                self.e("movzbl %s, %%edx" % buf.at(k))
+                self.e("movb $43, %al")
+                self.e("leal -112(%rdx), %ecx")
+                self.e("cmpl $10, %ecx")
+                self.e("jae %s" % pos)
+                self.e("movb $45, %al")
+                self.e("subl $64, %edx")
+                self.label(pos)
+                self.e("cmpb $32, %dl")
+                self.e("je %s" % fine)
+                self.e("leal -48(%rdx), %ecx")
+                self.e("cmpl $10, %ecx")
+                self.e("jb %s" % fine)
+                self.e("movb $48, %dl")
+                self.label(fine)
+                self.e("movb %%dl, %s" % buf.at(k))
+            self.e("movb %%al, %s" % to)
+            if trail:
+                at += 1
+            else:
+                start = 0
+        self.lea(buf.at(start), "rsi")
+        self.e("movl $%d, %%ecx" % (at - start))
+        self.e("call _cob_dput")
 
     def display_function(self, x):
         f = self.lower(x)
@@ -6820,6 +6932,9 @@ class Gen(Numbers, Text):
                     for r in (t if isinstance(t, list) else [t]):
                         if isinstance(r, dict) and "item" in r:
                             writes[r["item"]] = writes.get(r["item"], 0) + 1
+                if op == "set_true":
+                    for r in written_by(x):
+                        writes[r["item"]] = writes.get(r["item"], 0) + 1
                 for k, v in x.items():
                     if k not in ("fn", "line"):
                         walk(v)
@@ -6877,7 +6992,12 @@ class Gen(Numbers, Text):
         return "HID+%d(%%rip)" % off
 
     def para_label(self, name):
-        return "P_" + re.sub(r"[^A-Za-z0-9_]", "_", name)
+        if name not in self.labels:
+            lab = "P_" + re.sub(r"[^A-Za-z0-9_]", "_", name)
+            while lab in self.labels.values():
+                lab += "_"
+            self.labels[name] = lab
+        return self.labels[name]
 
     # --- conditions
     def jump(self, c, sense, target):
