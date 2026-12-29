@@ -1,7 +1,7 @@
       *> cobc: -fstatic-call
       *================================================================
-      * POT - an HTCPCP (RFC 2324) coffee pot for the HTTP Arena
-      * December Hackathon. One portable COBOL source that every
+      * POT - an HTCPCP (RFC 2324) coffee pot, a web server
+      * for coffee. One portable COBOL source that every
       * cobolverse compiler builds: plain fixed-format COBOL, no
       * ALLOCATE, no ADDRESS OF, no intrinsic functions.
       *

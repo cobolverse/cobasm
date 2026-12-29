@@ -22,9 +22,9 @@ One file, Python 3 standard library only.
   written in COBOL, and that ourobol translates its own 250 KB of source to exactly the C that
   one built with GnuCOBOL writes, in 0.05 seconds instead of 1.9.
 
-It began with one job: the [HTTP Arena](https://http-arena.com) December Hackathon pot
-(`examples/pot.cbl`), where it turns 1,026 lines of COBOL into a 33 KB binary that runs from an
-empty (`scratch`) image. Private while the hackathon runs.
+`examples/pot.cbl` is a web server: a coffee pot that speaks HTCPCP
+([RFC 2324](https://www.rfc-editor.org/rfc/rfc2324)). Its 1,026 lines become a 33 KB binary that
+runs from an empty (`scratch`) image.
 
 ## How it works
 
@@ -49,8 +49,7 @@ empty (`scratch`) image. Private while the hackathon runs.
 - **`--epoll-spin N` polls before it sleeps.** With it, `CALL "epoll_wait"` with a timeout
   first polls up to N times with a zero timeout, and blocks only when all of them come back
   empty. It returns what a single blocking call would; a server that empties its queue
-  quickly then skips most of the sleeps and wake-ups. Off by default; the HTTP Arena entry
-  uses 256.
+  quickly then skips most of the sleeps and wake-ups. Off by default.
 - **Strings compare and move in 8-byte pieces** against immediates when the lengths are
   known; otherwise a small assembly routine handles any length with COBOL's space padding.
 - **A number is digits only when someone looks.** A `PIC S9(7)V99 COMP-3` or a `PIC 9(5)` that
@@ -138,19 +137,10 @@ When a program prints something else than with GnuCOBOL,
 [cobreduce](https://github.com/cobolverse/cobreduce) makes it small:
 `cobreduce.py tests/differs.sh prog.cbl -o small.cbl`.
 
-`integrations/` has what the other cobolverse repositories need to use cobasm, until this one is
-public.
-
-The pot is also tested in the entry's repository, `cobolverse/http-arena-cobasm`: the
-hackathon's validator (437 of 437 checks) and 22,060 answers identical byte for byte to the
-GnuCOBOL build, over six random seeds and pipelined requests.
-
 ## Speed
 
-### cobol-bench
-
-Best of five runs on a 4-CPU cloud VM (Dec 29, 2026), GnuCOBOL 3.2 with `-O2`, in milliseconds.
-Both print the same.
+The programs of [cobol-bench](https://github.com/cobolverse/cobol-bench), in milliseconds: the best
+of five runs on a 4-CPU cloud VM (Dec 29, 2026), GnuCOBOL 3.2 with `-O2`. Both print the same.
 
 | program | GnuCOBOL | cobasm | times as fast |
 |---|---:|---:|---:|
@@ -163,28 +153,3 @@ Both print the same.
 | strings | 430 | 32.1 | 13 |
 | txn | 2,580 | 61.8 | 42 |
 | geometric mean | | | 57 |
-
-### The pot
-
-The same `pot.cbl` built four ways, on one 4-CPU cloud VM with wrk (Dec 20, 2026), two
-8-second runs each, requests per second. cobasm "before" is the first version (`b15583a`);
-"after" adds the scans, paragraph registers and `--epoll-spin 256`. The mix is the entry's
-`tests/bench.lua`: eight POST requests, a quarter of them answered 4xx.
-
-| setup | cobasm before | cobasm after | cobol2rust | GnuCOBOL 3.2 |
-|---|---:|---:|---:|---:|
-| server on 1 CPU, wrk on 3 | 193,000 | 198,000 | 168,000 | 150,000 |
-| same, a new connection every 25 requests | 103,000 | 106,000 | 92,000 | 84,000 |
-| same, 16 requests per write | 1,806,000 | 1,981,000 | 862,000 | 790,000 |
-| server on 2 CPUs, wrk on the other 2 | 303,000 | 361,000 | 321,000 | 328,000 |
-| server and wrk on all 4 CPUs | 285,000 | 345,000 | 314,000 | 329,000 |
-
-The hackathon's bench host gives the pot 16 cores of its own and sends 25 requests a
-connection, so the second row is the closest of these to it. There the kernel's TCP work is
-about 95% of each request: cobasm's code takes about 0.4 to 0.5 µs of the roughly 10 µs, so
-a faster compiler moves that row only a little. Pipelined, user time per request went from
-about 300 ns to 196 ns (cobol2rust about 780 ns).
-
-Caveats: one VM, wrk instead of the hackathon's gcannon, and the connection turnover
-imitated with `Connection: close` on every 25th request. cobol2rust ran as a host binary
-(its image could not be built here); GnuCOBOL ran in Docker with host networking.
