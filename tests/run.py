@@ -35,7 +35,7 @@ def main():
                 print("FAIL %s: did not compile\n%s" % (name, r.stderr))
                 failed += 1
                 continue
-            run = subprocess.run([exe], capture_output=True, timeout=30)
+            run = subprocess.run([exe], capture_output=True, timeout=30, cwd=tmp)
             want = open(os.path.join(progs, base + ".out"), "rb").read()
             if run.stdout != want:
                 failed += 1

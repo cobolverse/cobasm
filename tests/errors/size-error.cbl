@@ -1,9 +1,0 @@
-      *> expect: ON SIZE ERROR is not supported
-       IDENTIFICATION DIVISION.
-       PROGRAM-ID. E.
-       DATA DIVISION.
-       WORKING-STORAGE SECTION.
-       01 A BINARY-LONG.
-       PROCEDURE DIVISION.
-           ADD 1 TO A ON SIZE ERROR DISPLAY "x" END-ADD
-           STOP RUN.

@@ -1,10 +1,9 @@
-      *> expect: GO TO is not supported
+      *> expect: OCCURS DEPENDING ON is not supported
        IDENTIFICATION DIVISION.
        PROGRAM-ID. E.
        DATA DIVISION.
        WORKING-STORAGE SECTION.
-       01 A BINARY-LONG.
+       01 N PIC 9.
+       01 G. 05 A PIC X OCCURS 1 TO 5 DEPENDING ON N.
        PROCEDURE DIVISION.
-       P1.
-           GO TO P1.
            STOP RUN.

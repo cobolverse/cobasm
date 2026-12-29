@@ -1,0 +1,5 @@
+      *> expect: NOWHERE
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. E.
+       PROCEDURE DIVISION.
+           GO TO NOWHERE.

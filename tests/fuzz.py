@@ -13,6 +13,7 @@ import re
 import random
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -229,7 +230,8 @@ class Maker:
         srcs = []
         for _ in range(r.randint(1, 4)):
             x = r.choice(['"abc"', '","', r.choice(others), "SPACE"] +
-                         [n[0] for n in self.nums if n[4] in ("", "SEP")][:2])
+                         [n[0] for n in self.nums if n[4] in ("", "SEP") and not n[3]][:2])
+            # not a signed item: GnuCOBOL can leave a minus on a zero in it
             srcs.append("%s DELIMITED BY %s" % (x, r.choice(["SIZE", "SIZE", "SPACE", '","', '"BA"'])))
         self.say("MOVE %d TO P" % r.randint(0, 6))
         self.say("STRING " + " ".join(srcs), "    INTO %s WITH POINTER P" % t,
@@ -247,7 +249,8 @@ class Maker:
                           'DELIMITED BY "AA"', ""])
         parts = []
         if any(x[0] == "N" for x in into):
-            self.say('MOVE "%s" TO %s' % (r.choice(["12,7,45", "9 8 7", "1AA22AA3", "123456789", "4,,5"]), s))
+            delim = 'DELIMITED BY "," OR ALL " "'  # so that only digits get to the number
+            self.say('MOVE "%s" TO %s' % (r.choice(["12,7,45", "9 8 7", "123456789", "4,,5"]), s))
         for x in into:
             parts.append(x + (" DELIMITER IN J COUNT IN C1" if delim and r.random() < 0.4 else ""))
         self.say("MOVE %d TO P" % r.randint(1, 3), "MOVE 0 TO C2")
@@ -283,7 +286,7 @@ class Maker:
 
     def classes(self):
         r = self.r
-        x = r.choice(self.texts)[0] if r.random() < 0.7 else self.num(lambda n: n[4] in ("", "COMP-3"))[0]
+        x = r.choice(self.texts)[0] if r.random() < 0.7 else self.num(lambda n: n[4] == "" or n[4] == "COMP-3" and not n[3])[0]
         c = r.choice(["NUMERIC", "ALPHABETIC", "ALPHABETIC-LOWER", "NOT NUMERIC"])
         if x[0] == "N":
             c = "NUMERIC"
@@ -310,34 +313,52 @@ class Maker:
         self.show("%s(P:)" % t)
 
 
-def check(where, cobc, show):
+def check(where, cobc, show, most_refused):
+    """Run every program in a folder; how many of them went wrong. NAME.out next to NAME.cbl is
+    what it has to print, and where there is none, what it prints with cobc."""
+    where = os.path.abspath(where)
     files = sorted(f[:-4] for f in os.listdir(where) if f.endswith(".cbl"))
+    copies = ["-I", os.path.join(where, "copy")] if os.path.isdir(os.path.join(where, "copy")) else []
 
     def one(name):
+        """What is wrong with it, and whether that is only that cobasm refuses it"""
         src = os.path.join(where, name + ".cbl")
-        out = []
-        for build in ([cobc, "-x"], [sys.executable, COBASM]):
-            exe = os.path.join(where, name + ".exe")
-            r = subprocess.run(build + ["-o", exe, src], capture_output=True, text=True)
-            if r.returncode:
-                return name, "%s refuses it: %s" % (os.path.basename(build[-1]), r.stderr[-300:])
-            r = subprocess.run([exe], capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
-            os.unlink(exe)
-            out.append(r.stdout.split(b"\n"))
-        for k, (a, b) in enumerate(zip(out[0], out[1])):
-            if a != b:
-                return name, "line %d: cobc %r, cobasm %r" % (k + 1, a, b)
-        return name, None if len(out[0]) == len(out[1]) else "one of them stopped early"
+        out, trim = [], bytes
+        known = os.path.join(where, name + ".out")
+        if os.path.exists(known):
+            out.append(open(known, "rb").read().split(b"\n"))
+            trim = bytes.rstrip  # an editor may have cut the spaces at the end of a line
+        for build in ([cobc, "-x"], [sys.executable, COBASM])[len(out):]:
+            with tempfile.TemporaryDirectory() as tmp:  # each starts without the other's files
+                exe = os.path.join(tmp, "prog")
+                r = subprocess.run(build + copies + ["-o", exe, src], capture_output=True, text=True)
+                if r.returncode:
+                    if build[0] == cobc:
+                        return None, None  # cobc refuses it, so there is nothing to compare
+                    return r.stderr.strip()[-200:], ": error: " in r.stderr
+                try:
+                    r = subprocess.run([exe], capture_output=True, stdin=subprocess.DEVNULL, timeout=20, cwd=tmp)
+                except subprocess.TimeoutExpired:
+                    return "%s's does not stop" % os.path.basename(build[-1]), False
+                out.append(r.stdout.split(b"\n"))
+        for k, (a, b) in enumerate(zip(*out)):
+            if trim(a) != trim(b):
+                return "line %d: wanted %r, cobasm says %r" % (k + 1, a, b), False
+        return (None if len(out[0]) == len(out[1]) else "one of them stopped early"), False
 
-    bad = 0
+    bad = refused = skipped = 0
     with ThreadPoolExecutor(os.cpu_count()) as pool:
-        for name, what in pool.map(one, files):
+        for name, (what, no) in zip(files, pool.map(one, files)):
+            skipped += no is None
             if what:
-                bad += 1
-                if bad <= show:
+                refused += no
+                bad += not no
+                if not no and bad <= show or no and refused <= show:
                     print("%s: %s" % (name, what))
-    print("%d of %d programs agree" % (len(files) - bad, len(files)))
-    return bad
+    print("%d programs: %d agree, %d refused, %d wrong%s" % (
+        len(files), len(files) - bad - refused - skipped, refused, bad,
+        ", %d are not for cobc" % skipped if skipped else ""))
+    return bad or refused > most_refused
 
 
 def main():
@@ -347,6 +368,8 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--programs", type=int, default=50)
     ap.add_argument("--cobc", default="cobc")
+    ap.add_argument("--refused", type=int, default=0, metavar="N",
+                    help="how many programs cobasm may refuse")
     ap.add_argument("--show", type=int, default=10)
     a = ap.parse_args()
     if a.out:
@@ -356,7 +379,7 @@ def main():
             with open(os.path.join(a.out, name + ".cbl"), "w") as f:
                 f.write(Maker(a.seed + k).program(name))
     if a.check:
-        return 1 if check(a.check, a.cobc, a.show) else 0
+        return 1 if check(a.check, a.cobc, a.show, a.refused) else 0
     return 0
 
 

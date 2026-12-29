@@ -140,8 +140,8 @@ class Directives:
         elif not self.on:
             return None
         elif word in ("DEFINE", "SET"):
-            m = re.match(r"(?:CONSTANT\s+)?(\S+)\s*(?:AS\s+)?(.*)", rest, re.I)
-            rest = re.sub(r"\(", " ", rest, 1).replace(")", "") if word == "SET" else rest
+            # Micro Focus writes $SET CONSTANT NAME(VALUE)
+            m = re.match(r"(?:CONSTANT\s+)?([^\s(]+)\s*(?:AS\s+)?(.*)", rest, re.I)
             if word == "SET" and not re.match("CONSTANT", rest, re.I):
                 return None  # a compiler option of Micro Focus
             name, what = m[1].upper(), re.sub(r"\s+OVERRIDE$", "", m[2], flags=re.I).strip()
@@ -3727,7 +3727,13 @@ class Numbers:
         it = ref["item"]
         if it in self.pinned and it.kind == "num":
             p = self.pinned[it]
-            if v[0] == "imm" or v[1] != p:
+            if v[0] == "imm":
+                self.set_reg(p, v)
+            elif it.enc == "comp5" and it.size < 8:  # what doesn't fit wraps around, as in memory
+                how = {(4, 1): "slq", (4, 0): "l", (2, 1): "swq", (2, 0): "zwl",
+                       (1, 1): "sbq", (1, 0): "zbl"}[it.size, int(it.signed)]
+                self.e("mov%s %s, %s" % (how, reg(v[1], it.size), reg(p, 8 if it.signed else 4)))
+            elif v[1] != p:
                 self.set_reg(p, v)
             return
         if it.kind == "bin":
@@ -3747,7 +3753,10 @@ class Numbers:
         m, _ = self.addr(ref, pool)
         s = it.size
         if v[0] == "imm":
-            self.store_bytes(m, encode_number(it, v[1]), pool)
+            if it.enc == "comp5":  # may hold more than its PICTURE says
+                self.store_bytes(m, (v[1] % (1 << 8 * s)).to_bytes(s, "little"), pool)
+            else:
+                self.store_bytes(m, encode_number(it, v[1]), pool)
             return
         r = v[1]
         if not it.raw or it.enc == "comp5":
@@ -4367,7 +4376,7 @@ class Numbers:
                 shared = self.keep_operands(shared, st["dst"])
             for dst in st["dst"]:
                 me = ("ref", {k: v for k, v in dst.items() if k != "round"})
-                if op == "add" and not check and self.whole(st["expr"]) and \
+                if op == "add" and not check and not dst.get("round") and self.whole(st["expr"]) and \
                         (dst["item"].kind == "bin" or dst["item"].enc == "comp5"):
                     dst["wraps"] = True  # as adding to the register would
                 if op == "compute":
@@ -4930,6 +4939,10 @@ class Text:
             self.store_num(dst, self.ev(src, pool), pool)
             return
         edited = it.kind == "edited" and dst["rs"] is None
+        if number and src[0] == "ref" and src[1]["rs"] is None and self.same_digits(it, src[1]["item"]):
+            # one like the other: GnuCOBOL copies the bytes, even if they are not digits
+            self.move_alnum(self.bytes_of(dst), ("ref", self.bytes_of(src[1])), pool)
+            return
         if number or edited:
             if self.is_numeric(src) or src[0] == "fig" and src[1] == b"0":
                 self.assign(dst, self.lower(src))
@@ -4965,6 +4978,12 @@ class Text:
             self.move_right(dst, src, pool)
             return
         self.move_alnum(dst, src, pool)
+
+    @staticmethod
+    def same_digits(a, b):
+        return a.enc == b.enc == "disp" and a.kind == b.kind == "num" and a.raw and b.raw and \
+            (a.pdigits, a.scale, a.signed, a.sign_lead, a.sign_sep) == \
+            (b.pdigits, b.scale, b.signed, b.sign_lead, b.sign_sep) and not a.blank_zero
 
     def bytes_of(self, ref):
         return self.memref(lambda pool: self.addr(ref, pool))
@@ -9098,10 +9117,28 @@ class Gen(Numbers, Text, Files, Programs):
         if x[0] == "func" and x[1] in ("ABS", "MAX", "MIN") and same:
             like = same[0][1]["item"]
             t["item"].signed = like.signed
+            if len(same) < len(x[2]) or \
+                    len({(a[1]["item"].digits, a[1]["item"].scale, a[1]["item"].signed) for a in same}) > 1:
+                # it would look like the item it was found in
+                raise self.err("DISPLAY FUNCTION %s of items with different PICTUREs is not supported; "
+                               "MOVE it to an item first" % x[1])
             t["item"].digits = self.text_digits(like) if like.kind == "num" else like.digits
         else:
-            t["item"].digits = 9 if max(abs(f.n.lo), abs(f.n.hi)) < 1 << 60 else 18
-            t["item"].signed = False
+            digits = 9 if max(abs(f.n.lo), abs(f.n.hi)) < 1 << 60 else 18
+            t["item"].digits, t["item"].signed = digits, False
+            if f.n.lo < 0:
+                # GnuCOBOL shows a minus, and no plus
+                t["item"].signed = True
+                self.assign(t, f)
+                plus = self.new("plus")
+                self.e("cmpq $0, %s" % self.addr(t, self.mkpool())[0])
+                self.e("jge %s" % plus)
+                self.parallel_moves([("rsi", ("lea", Mem(self.lit(b"-"), 0))), ("rcx", ("imm", 1))])
+                self.e("call _cob_dput")
+                self.label(plus)
+                f = self.lower(("func", "ABS", [("ref", t)]))
+                t = self.temp(18, scale)
+                t["item"].digits, t["item"].signed = digits, False
         self.assign(t, f)
         self.display_number(t)
 

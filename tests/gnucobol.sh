@@ -10,7 +10,7 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$here/progs:/w" cobasm-gnucobol sh -c
   cd /tmp
   for f in /w/*.cbl; do
     n=$(basename "$f" .cbl)
-    cobc -x -O2 -fstatic-call -o "/tmp/$n" "$f" 2>&1 | grep -v -e FORTIFY -e command-line || true
+    cobc -x -O2 -fstatic-call -I /w -o "/tmp/$n" "$f" 2>&1 | grep -v -e FORTIFY -e command-line || true
     "/tmp/$n" > "/w/$n.out"
   done'
 echo "wrote $(ls "$here"/progs/*.out | wc -l) expected outputs"

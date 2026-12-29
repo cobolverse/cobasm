@@ -1,0 +1,41 @@
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. FLOW.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 I PIC 99 VALUE 0. 01 K PIC 99.
+       01 T. 05 E OCCURS 5 ASCENDING KEY TAG INDEXED BY X.
+             10 TAG PIC X(3). 10 V PIC 99.
+       PROCEDURE DIVISION.
+       MAIN SECTION.
+       START-UP.
+           PERFORM FILL-1 VARYING I FROM 1 BY 1 UNTIL I > 5.
+           MOVE 0 TO I.
+       AGAIN.
+           ADD 1 TO I.
+           IF I < 3 GO TO AGAIN.
+           DISPLAY "I " I.
+           PERFORM STEP-A THRU STEP-C.
+           MOVE 2 TO K. PERFORM CHOOSE THRU CHOOSE-END.
+           MOVE 9 TO K. PERFORM CHOOSE THRU CHOOSE-END.
+           SET X TO 1.
+           SEARCH E AT END DISPLAY "NONE" WHEN TAG(X) = "C04"
+              DISPLAY "FOUND " V(X).
+           SEARCH ALL E AT END DISPLAY "NONE" WHEN TAG(X) = "C02"
+              DISPLAY "FOUND " V(X).
+           SEARCH ALL E AT END DISPLAY "NONE" WHEN TAG(X) = "C09"
+              DISPLAY "WRONG".
+           IF I = 1 OR 3 AND NOT > 5 DISPLAY "ABBREVIATED".
+           GO TO FINISH.
+       FILL-1.
+           STRING "C0" I(2:1) DELIMITED BY SIZE INTO TAG(I).
+           COMPUTE V(I) = I * 11.
+       STEP-A. DISPLAY "A".
+       STEP-B. IF I = 3 GO TO STEP-C. DISPLAY "WRONG".
+       STEP-C. DISPLAY "C".
+       CHOOSE. GO TO ONE TWO DEPENDING ON K. DISPLAY "OTHER".
+           GO TO CHOOSE-END.
+       ONE. DISPLAY "ONE". GO TO CHOOSE-END.
+       TWO. DISPLAY "TWO".
+       CHOOSE-END. EXIT.
+       FINISH.
+           STOP RUN.
