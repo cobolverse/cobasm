@@ -1,0 +1,9 @@
+      *> expect: 38 digits
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. E.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01 A PIC S9(18). 01 B PIC S9(18). 01 C PIC S9(18).
+       PROCEDURE DIVISION.
+           ACCEPT A. ACCEPT B. ACCEPT C.
+           COMPUTE A = A * B * C. STOP RUN.

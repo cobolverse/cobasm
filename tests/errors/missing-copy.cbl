@@ -1,9 +1,8 @@
-      *> expect: USAGE DISPLAY numeric items
+      *> expect: NOTHERE
        IDENTIFICATION DIVISION.
        PROGRAM-ID. E.
        DATA DIVISION.
        WORKING-STORAGE SECTION.
-       01 A PIC 9(4).
+       COPY NOTHERE.
        PROCEDURE DIVISION.
-           CONTINUE
            STOP RUN.
