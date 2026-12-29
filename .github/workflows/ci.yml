@@ -3,6 +3,8 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   tests:
     runs-on: ubuntu-24.04
@@ -18,9 +20,41 @@ jobs:
           printf 'BREW /pot-0 HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nstart' \
             | timeout 5 nc -q1 127.0.0.1 8080 | tee answer.txt
           grep -q "418 I'm a teapot" answer.txt
+  cobolverse:
+    # programs from the other repositories, against what their own tests expect
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/cobolverse.sh
   gnucobol:
     # the expected outputs must still be what GnuCOBOL 3.2 prints
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: tests/gnucobol.sh && git diff --exit-code tests/progs
+  random:
+    # random programs must print the same as with GnuCOBOL 3.2
+    runs-on: ubuntu-24.04
+    env:
+      CRUSTSMITH: daa52a1a38ae4b677f0c7fc3d44c693f39edf79c
+      COBOL_BENCH: af39b429a905aa01366a30024a143c2e82d9341eb76ec8bab3f328a3fcc5d6a9
+    steps:
+      - uses: actions/checkout@v4
+      - name: 300 programs from tests/fuzz.py
+        run: |
+          python3 tests/fuzz.py --out "$RUNNER_TEMP/own" --seed 1 --programs 300
+          tests/against-gnucobol.sh "$RUNNER_TEMP/own"
+      - name: 200 programs from crustsmith, with files, SORT and CALL
+        run: |
+          git init -q "$RUNNER_TEMP/crustsmith" && cd "$RUNNER_TEMP/crustsmith"
+          git fetch -q --depth 1 https://github.com/cobolverse/crustsmith "$CRUSTSMITH"
+          git checkout -q FETCH_HEAD && cargo build -q --release
+          target/release/crustsmith --seed 91000 --programs 200 --statements 40 --no-redefines \
+            --outdir "$RUNNER_TEMP/random"
+          "$GITHUB_WORKSPACE/tests/against-gnucobol.sh" "$RUNNER_TEMP/random" --refused 2
+      - name: The programs of cobol-bench
+        run: |
+          git init -q --object-format=sha256 "$RUNNER_TEMP/bench" && cd "$RUNNER_TEMP/bench"
+          git fetch -q --depth 1 https://github.com/cobolverse/cobol-bench "$COBOL_BENCH"
+          git checkout -q FETCH_HEAD
+          "$GITHUB_WORKSPACE/tests/against-gnucobol.sh" programs

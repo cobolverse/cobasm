@@ -6,6 +6,7 @@ SIZE ERROR, STRING, UNSTRING, INSPECT, classes, SEARCH, quotients in sums.
   python3 tests/fuzz.py --out DIR --seed 1 --programs 50     write programs
   python3 tests/fuzz.py --check DIR                          run them through cobc and
                                                              cobasm and compare
+  cobreduce.py "tests/differs.sh" prog.cbl                   make one that differs small
 """
 import argparse
 import os
@@ -313,7 +314,7 @@ class Maker:
         self.show("%s(P:)" % t)
 
 
-def check(where, cobc, show, most_refused):
+def check(where, cobc, show, most_refused, text):
     """Run every program in a folder; how many of them went wrong. NAME.out next to NAME.cbl is
     what it has to print, and where there is none, what it prints with cobc."""
     where = os.path.abspath(where)
@@ -337,7 +338,7 @@ def check(where, cobc, show, most_refused):
                         return None, None  # cobc refuses it, so there is nothing to compare
                     return r.stderr.strip()[-200:], ": error: " in r.stderr
                 try:
-                    r = subprocess.run([exe], capture_output=True, stdin=subprocess.DEVNULL, timeout=20, cwd=tmp)
+                    r = subprocess.run([exe], capture_output=True, input=text, timeout=20, cwd=tmp)
                 except subprocess.TimeoutExpired:
                     return "%s's does not stop" % os.path.basename(build[-1]), False
                 out.append(r.stdout.split(b"\n"))
@@ -368,6 +369,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--programs", type=int, default=50)
     ap.add_argument("--cobc", default="cobc")
+    ap.add_argument("--input", default="", metavar="TEXT", help="what they read from standard input")
     ap.add_argument("--refused", type=int, default=0, metavar="N",
                     help="how many programs cobasm may refuse")
     ap.add_argument("--show", type=int, default=10)
@@ -379,7 +381,7 @@ def main():
             with open(os.path.join(a.out, name + ".cbl"), "w") as f:
                 f.write(Maker(a.seed + k).program(name))
     if a.check:
-        return 1 if check(a.check, a.cobc, a.show, a.refused) else 0
+        return 1 if check(a.check, a.cobc, a.show, a.refused, a.input.encode()) else 0
     return 0
 
 
