@@ -128,7 +128,12 @@ class Maker:
             self.say("MOVE %s TO %s" % (self.literal(), d))
         elif kind == 2:
             d = self.num()[0]
-            self.say("MOVE %s TO %s" % (r.choice(self.texts)[0], d))
+            # text that is no number leaves digits that aren't any
+            t = r.choice(self.texts)
+            v = r.choice(["12.5", "-7", " 42", "00100", "+3.25", "9", "1,234", "77-", "0"])
+            if len(v) > t[1]:
+                return
+            self.say('MOVE "%s" TO %s' % (v, t[0]), "MOVE %s TO %s" % (t[0], d))
         elif kind == 3:
             n = self.num(lambda n: n[2] == 0)
             d = r.choice(self.texts)[0] if r.random() < 0.6 else "J"
@@ -152,9 +157,11 @@ class Maker:
         # zeros where the picture has spaces: keep to those that fit
         # (nor one that is cut to nothing, whose sign it keeps in some pictures)
         fits = [n for n in self.nums if n[1] - n[2] <= self.room[k] and (
-            n[2] <= self.scale[k] or not n[3])] or [("ZERO", 1, 0)]
+            n[2] <= self.scale[k] or not n[3]) and (
+                n[4][:3] in ("", "SEP") or n[4] == "COMP-3")] or [("ZERO", 1, 0)]
         lits = [x for x in (self.literal() for _ in range(9))
-                if len(x.lstrip("-").split(".")[0]) <= self.room[k] and x[:3] != "-0."] or ["ZERO"]
+                if len(x.lstrip("-").split(".")[0]) <= self.room[k] and x[:3] != "-0."
+                and len(x.partition(".")[2]) <= self.scale[k]] or ["ZERO"]
         n = r.choice(fits)
         if r.random() < 0.3 and n[1] - n[2] < self.room[k]:
             self.say("COMPUTE %s ROUNDED = %s * %s" % (
@@ -239,6 +246,8 @@ class Maker:
         delim = r.choice(["DELIMITED BY \",\"", "DELIMITED BY ALL SPACES", 'DELIMITED BY "," OR ALL " "',
                           'DELIMITED BY "AA"', ""])
         parts = []
+        if any(x[0] == "N" for x in into):
+            self.say('MOVE "%s" TO %s' % (r.choice(["12,7,45", "9 8 7", "1AA22AA3", "123456789", "4,,5"]), s))
         for x in into:
             parts.append(x + (" DELIMITER IN J COUNT IN C1" if delim and r.random() < 0.4 else ""))
         self.say("MOVE %d TO P" % r.randint(1, 3), "MOVE 0 TO C2")
