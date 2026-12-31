@@ -9634,6 +9634,8 @@ class Gen(Numbers, Text, Files, Programs):
             self.label(lelse)
 
     def g_evaluate(self, st):
+        if self.opts.get("dense_evaluate") and self.g_dense_evaluate(st):
+            return
         subj = st["subj"]
         lend = self.new("esac")
         for objs, body in st["whens"]:
@@ -9654,6 +9656,72 @@ class Gen(Numbers, Text, Files, Programs):
             self.e("jmp %s" % lend)
             self.label(lnext)
         self.label(lend)
+
+    def g_dense_evaluate(self, st):
+        """Compile dense, disjoint integer WHEN literals to a jump table.
+
+        Ranges, ANY, NOT, nonconstant expressions and overlapping values use
+        the normal ordered comparison path. The subject is restricted to
+        a numeric data item, and the table is bounded in size.
+        """
+        subj = st["subj"]
+        if subj[0] != "ref" or not self.is_numeric(subj):
+            return False
+        ref = subj[1]
+        item = ref["item"]
+        # Restrict to a scalar native binary integer. In particular, do not
+        # truncate fractional DISPLAY/COMP-3 subjects or unsigned 64-bit values.
+        if (item.kind != "bin" or item.scale or ref["subs"] or
+                (item.size == 8 and not item.signed)):
+            return False
+        values = {}
+        default = None
+        bodies = []
+        for objs, body in st["whens"]:
+            label = self.new("densewhen")
+            if objs is None:
+                if default is not None:
+                    return False
+                default = label
+            else:
+                if default is not None:
+                    return False
+                for obj in objs:
+                    if obj[0] != "val" or obj[1] or obj[3] is not None:
+                        return False
+                    if obj[2][0] != "num" and not (obj[2][0] == "neg" and obj[2][1][0] == "num"):
+                        return False
+                    val = self.const(obj[2])
+                    if val is None or val in values or not imm_ok(val):
+                        return False
+                    values[val] = label
+            bodies.append((label, body))
+        if len(values) < 4:
+            return False
+        lo, hi = min(values), max(values)
+        span = hi - lo + 1
+        if span > 256 or len(values) * 2 < span:
+            return False
+        done = self.new("denseend")
+        default = default or done
+        table = self.new("densetable")
+        self.ro.append(".balign 8")
+        self.ro.append(table + ":")
+        self.ro.extend(".quad " + values.get(n, default) for n in range(lo, hi + 1))
+        pool = self.mkpool()
+        v = self.ev(subj, pool, want_reg=True)[1]
+        if lo:
+            self.e("subq $%d, %%%s" % (lo, v))
+        # Unsigned comparison also rejects values below lo after subtraction.
+        self.e("cmpq $%d, %%%s" % (span - 1, v))
+        self.e("ja %s" % default)
+        self.e("jmp *%s(,%%%s,8)" % (table, v))
+        for label, body in bodies:
+            self.label(label)
+            self.gen_stmts(body)
+            self.e("jmp %s" % done)
+        self.label(done)
+        return True
 
     def when_cond(self, subj, obj):
         if obj[0] == "also":
@@ -10405,6 +10473,8 @@ class Gen(Numbers, Text, Files, Programs):
         self.labels = {}
         self.section_end = self.sentence_end = None
         live = self.inline_paragraphs() if self.modern and not self.linear else None
+        if self.opts.get("inline_leaves") and not self.modern and not self.linear:
+            self.inline_binary_leaves()
         if n:
             self.out.append("")
             self.out.append("# program %s" % p.program_id)
@@ -10526,6 +10596,31 @@ class Gen(Numbers, Text, Files, Programs):
         self.e("jmp %s" % (self.leave if self.p.main else "_cob_exit"))
         self.out += self.cold
         self.cold = []
+
+    def inline_binary_leaves(self):
+        """Opt in to small leaf inlining for binary-only programs.
+
+        The modern path already inlines paragraphs. Preserve the old path's
+        reachability and fall-through behavior; only change direct PERFORM-once
+        sites whose bodies have no paragraph transfers or external calls.
+        """
+        allowed = {"sentence", "move", "add", "compute", "if", "evaluate",
+                   "perform", "nop", "exit_perform"}
+        candidates = {}
+        for name, body, _, _ in self.p.paras:
+            stmts = list(walk_statements(body or []))
+            if (0 < len(stmts) <= 24 and
+                    all(st["op"] in allowed and not performs(st) for st in stmts)):
+                candidates[name] = body
+        # Materialize sites before rewriting so inserted bodies aren't visited
+        # again. Keep the original paragraph definition for fall-through.
+        sites = [st for _, body, _, _ in self.p.paras
+                 for st in walk_statements(body or [])
+                 if st["op"] == "perform" and st["kind"] == "once"
+                 and not st.get("thru") and st.get("target") in candidates]
+        for st in sites:
+            st["body"] = [{"op": "inlined", "body": candidates[st["target"]]}]
+            st["target"] = None
 
     def inline_paragraphs(self):
         """Put paragraphs in the place of their PERFORM where that is cheap.
@@ -10945,6 +11040,10 @@ def main(argv=None):
                     help="a constant for >>IF")
     ap.add_argument("--epoll-spin", type=int, default=0, metavar="N",
                     help="CALL \"epoll_wait\" polls up to N times before it sleeps (default 0)")
+    ap.add_argument("--dense-evaluate", action="store_true",
+                    help="lower dense integer EVALUATE to bounded jump tables")
+    ap.add_argument("--inline-leaves", action="store_true",
+                    help="inline small leaf PERFORM-once paragraphs in binary-only programs")
     ap.add_argument("--version", action="version", version="cobasm " + __version__)
     a = ap.parse_args(argv)
     with open(a.source, encoding="latin-1") as f:
@@ -10959,6 +11058,7 @@ def main(argv=None):
         define[name] = int(value) if re.fullmatch(r"-?\d+", value) else value or 1
     try:
         asm = compile_source(text, a.free, {"epoll_spin": a.epoll_spin, "define": define,
+                                              "dense_evaluate": a.dense_evaluate, "inline_leaves": a.inline_leaves,
                                               "debug": a.source if a.g else None},
                              [os.path.dirname(a.source)] + a.I, more)
     except CobolError as ex:

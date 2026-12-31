@@ -55,6 +55,12 @@ runs from an empty (`scratch`) image.
   first polls up to N times with a zero timeout, and blocks only when all of them come back
   empty. It returns what a single blocking call would; a server that empties its queue
   quickly then skips most of the sleeps and wake-ups. Off by default.
+- **`--dense-evaluate` lowers dense, disjoint integer WHEN literals to bounded jump tables.**
+  Scalar native binary subjects use an unsigned bounds check; overlapping cases, ranges,
+  fractional values and other expressions keep ordered comparisons. Off by default.
+- **`--inline-leaves` inlines small PERFORM-once leaves in binary-only programs.**
+  It excludes external calls and paragraph transfers, preserves fall-through, and keeps
+  the existing inlining behavior for modern programs. Off by default.
 - **Strings compare and move in 8-byte pieces** against immediates when the lengths are
   known; otherwise a small assembly routine handles any length with COBOL's space padding.
 - **A number is digits only when someone looks.** A `PIC S9(7)V99 COMP-3` or a `PIC 9(5)` that
