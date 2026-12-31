@@ -7,7 +7,7 @@ progs/NAME.out, which GnuCOBOL 3.2 wrote for the same program
 the message on its first line ("*> expect: ..."). With -g every program must
 be the same code, with a line number for its statements.
 
-    tests/run.py [-v]
+    tests/run.py [-v] [--dense-evaluate] [--inline-leaves]
 """
 import os
 import subprocess
@@ -18,12 +18,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 COBASM = os.path.join(HERE, "..", "cobasm.py")
 
 
-def debug_lines(sources, tmp):
+def debug_lines(sources, tmp, compiler_flags=()):
     """What is wrong with the assembly that -g writes, or None"""
     asm = []
     for flags in ([], ["-g"]):
         out = os.path.join(tmp, "prog.s")
-        subprocess.run([sys.executable, COBASM, "-S", "-o", out] + flags + sources, check=True)
+        subprocess.run([sys.executable, COBASM, "-S", "-o", out] + list(compiler_flags) + flags + sources, check=True)
         with open(out) as f:
             asm.append(f.read().split("\n"))
     marks = [ln.split() for ln in asm[1] if ln.startswith(("\t.loc ", "\t.file "))]
@@ -39,6 +39,7 @@ def debug_lines(sources, tmp):
 
 def main():
     verbose = "-v" in sys.argv
+    compiler_flags = [f for f in ("--dense-evaluate", "--inline-leaves") if f in sys.argv]
     failed = 0
     count = 0
     with tempfile.TemporaryDirectory() as tmp:
@@ -52,7 +53,7 @@ def main():
             more = os.path.join(progs, base + ".d")  # the other sources of this program
             more = [os.path.join(more, x) for x in sorted(os.listdir(more))] if os.path.isdir(more) else []
             sources = [os.path.join(progs, name)] + more
-            r = subprocess.run([sys.executable, COBASM] + sources + ["-o", exe],
+            r = subprocess.run([sys.executable, COBASM] + compiler_flags + sources + ["-o", exe],
                                capture_output=True, text=True)
             if r.returncode != 0:
                 print("FAIL %s: did not compile\n%s" % (name, r.stderr))
@@ -61,7 +62,7 @@ def main():
             run = subprocess.run([exe, "one", "two x"], capture_output=True, timeout=30, cwd=tmp,
                                  env=dict(os.environ, COBASM_TEST="it works"))
             want = open(os.path.join(progs, base + ".out"), "rb").read()
-            wrong = debug_lines(sources, tmp)
+            wrong = debug_lines(sources, tmp, compiler_flags)
             if wrong:
                 failed += 1
                 print("FAIL %s: %s" % (name, wrong))
@@ -85,7 +86,7 @@ def main():
             path = os.path.join(errs, name)
             first = open(path).readline()
             want = first.split("expect:", 1)[1].strip()
-            r = subprocess.run([sys.executable, COBASM, path, "-S", "-o", os.devnull],
+            r = subprocess.run([sys.executable, COBASM] + compiler_flags + [path, "-S", "-o", os.devnull],
                                capture_output=True, text=True)
             if r.returncode == 0 or want not in r.stderr:
                 failed += 1
