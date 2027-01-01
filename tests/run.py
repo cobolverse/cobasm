@@ -7,7 +7,7 @@ progs/NAME.out, which GnuCOBOL 3.2 wrote for the same program
 the message on its first line ("*> expect: ..."). With -g every program must
 be the same code, with a line number for its statements.
 
-    tests/run.py [-v] [--dense-evaluate] [--inline-leaves]
+    tests/run.py [-v] [--dense-evaluate] [--inline-leaves] [--inline-single-use]
 """
 import os
 import subprocess
@@ -39,7 +39,7 @@ def debug_lines(sources, tmp, compiler_flags=()):
 
 def main():
     verbose = "-v" in sys.argv
-    compiler_flags = [f for f in ("--dense-evaluate", "--inline-leaves") if f in sys.argv]
+    compiler_flags = [f for f in ("--dense-evaluate", "--inline-leaves", "--inline-single-use") if f in sys.argv]
     failed = 0
     count = 0
     with tempfile.TemporaryDirectory() as tmp:

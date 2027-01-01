@@ -10475,6 +10475,8 @@ class Gen(Numbers, Text, Files, Programs):
         live = self.inline_paragraphs() if self.modern and not self.linear else None
         if self.opts.get("inline_leaves") and not self.modern and not self.linear:
             self.inline_binary_leaves()
+        if self.opts.get("inline_single_use") and not self.modern and not self.linear:
+            self.inline_binary_single_use()
         if n:
             self.out.append("")
             self.out.append("# program %s" % p.program_id)
@@ -10621,6 +10623,50 @@ class Gen(Numbers, Text, Files, Programs):
         for st in sites:
             st["body"] = [{"op": "inlined", "body": candidates[st["target"]]}]
             st["target"] = None
+
+    def inline_binary_single_use(self):
+        """Inline bounded, acyclic single-site PERFORM-once paragraphs.
+
+        The modern path already inlines single-site paragraphs. Keep binary
+        fall-through definitions and use the existing scoped inlined node.
+        """
+        bodies = {name: body for name, body, _, _ in self.p.paras if body is not None}
+        uses, edges = {}, {}
+        for name, body in bodies.items():
+            edges[name] = set()
+            for st in walk_statements(body):
+                for target, last in performs(st):
+                    edges[name].add(target)
+                    edges[name].add(last)
+                    once = st["op"] == "perform" and st["kind"] == "once" and not st.get("thru")
+                    uses.setdefault(target, []).append(once)
+                    if last != target:
+                        uses.setdefault(last, []).append(False)
+        def recursive(node, seen):
+            if node not in bodies or node in seen:
+                return True
+            return any(recursive(t, seen | {node}) for t in edges[node])
+        prohibited = {"call", "invoke", "stop", "goback", "goto", "exit_section",
+                      "next_sentence", "io", "sort_file", "release", "return"}
+        selected = {name for name, body in bodies.items()
+                    if uses.get(name) == [True]
+                    and 0 < sum(1 for _ in walk_statements(body)) <= 220
+                    and not any(st["op"] in prohibited for st in walk_statements(body))
+                    and not recursive(name, set())}
+        def transform(x):
+            if isinstance(x, dict):
+                if (x.get("op") == "perform" and x.get("kind") == "once"
+                        and not x.get("thru") and x.get("target") in selected):
+                    return {**x, "target": None,
+                            "body": [{"op": "inlined", "body": transform(bodies[x["target"]])}]}
+                return {k: transform(v) for k, v in x.items()}
+            if isinstance(x, list):
+                return [transform(v) for v in x]
+            if isinstance(x, tuple):
+                return tuple(transform(v) for v in x)
+            return x
+        self.p.paras = [(name, transform(body), line, sec)
+                        for name, body, line, sec in self.p.paras]
 
     def inline_paragraphs(self):
         """Put paragraphs in the place of their PERFORM where that is cheap.
@@ -11044,6 +11090,8 @@ def main(argv=None):
                     help="lower dense integer EVALUATE to bounded jump tables")
     ap.add_argument("--inline-leaves", action="store_true",
                     help="inline small leaf PERFORM-once paragraphs in binary-only programs")
+    ap.add_argument("--inline-single-use", action="store_true",
+                    help="inline bounded nonrecursive single-site PERFORM-once paragraphs in binary-only programs")
     ap.add_argument("--version", action="version", version="cobasm " + __version__)
     a = ap.parse_args(argv)
     with open(a.source, encoding="latin-1") as f:
@@ -11059,6 +11107,7 @@ def main(argv=None):
     try:
         asm = compile_source(text, a.free, {"epoll_spin": a.epoll_spin, "define": define,
                                               "dense_evaluate": a.dense_evaluate, "inline_leaves": a.inline_leaves,
+                                              "inline_single_use": a.inline_single_use,
                                               "debug": a.source if a.g else None},
                              [os.path.dirname(a.source)] + a.I, more)
     except CobolError as ex:

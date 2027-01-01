@@ -61,6 +61,11 @@ runs from an empty (`scratch`) image.
 - **`--inline-leaves` inlines small PERFORM-once leaves in binary-only programs.**
   It excludes external calls and paragraph transfers, preserves fall-through, and keeps
   the existing inlining behavior for modern programs. Off by default.
+- **`--inline-single-use` inlines bounded nonrecursive single-site PERFORM-once
+  paragraphs in binary-only programs.** Its separate scope preserves EXIT PARAGRAPH
+  and EXIT PERFORM. The original body remains for fall-through; linear control flow
+  and external calls are excluded. Modern programs already have single-site inlining.
+  Off by default.
 - **Strings compare and move in 8-byte pieces** against immediates when the lengths are
   known; otherwise a small assembly routine handles any length with COBOL's space padding.
 - **A number is digits only when someone looks.** A `PIC S9(7)V99 COMP-3` or a `PIC 9(5)` that
