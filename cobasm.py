@@ -15,6 +15,8 @@ README.md. Anything outside it is a compile error with a line number, never a
 silent guess.
 """
 import argparse
+import hashlib
+import struct
 import os
 import re
 import subprocess
@@ -8625,9 +8627,52 @@ class Programs:
 # code generation: expressions, statements, control flow
 # ---------------------------------------------------------------------------
 
+# Profile files are private, little-endian and tied to expanded source and
+# compiler revision/options. Only IF arm counts are recorded; never input data.
+PROFILE_MAGIC = b"COBPRF1\0"
+PROFILE_HEADER = struct.Struct("<8s32sQ")
+PROFILE_PAIR = struct.Struct("<QQ")
+PROFILE_MAX_SITES = 1000000
+
+
+def read_branch_profile(path, key):
+    try:
+        with open(path, "rb") as f:
+            data = f.read(PROFILE_HEADER.size + PROFILE_MAX_SITES * PROFILE_PAIR.size + 1)
+    except OSError as ex:
+        raise CobolError("cannot read branch profile: %s" % ex)
+    if len(data) < PROFILE_HEADER.size:
+        raise CobolError("invalid or truncated branch profile")
+    magic, fingerprint, count = PROFILE_HEADER.unpack_from(data)
+    if magic != PROFILE_MAGIC or count > PROFILE_MAX_SITES or \
+            len(data) != PROFILE_HEADER.size + count * PROFILE_PAIR.size:
+        raise CobolError("invalid or truncated branch profile")
+    if fingerprint != key:
+        raise CobolError("branch profile does not match this source, compiler and options")
+    return list(PROFILE_PAIR.iter_unpack(data[PROFILE_HEADER.size:]))
+
+
+def branch_profile_key(parts, opts):
+    h = hashlib.sha256(PROFILE_MAGIC)
+    # Match the exact compiler build as well as expanded COPY/REPLACE tokens.
+    with open(__file__, "rb") as f:
+        h.update(hashlib.sha256(f.read()).digest())
+    for name in ("epoll_spin", "dense_evaluate", "inline_leaves", "inline_single_use"):
+        value = opts.get(name, 0)
+        h.update(repr((name, int(value))).encode("ascii"))
+    for part in parts:
+        h.update(repr([(t.kind, t.val) for t in part]).encode("utf-8"))
+        h.update(b"\0")
+    return h.digest()
+
+
 class Gen(Numbers, Text, Files, Programs):
     def __init__(self, whole, ws_size, image, opts=None):
         self.opts = opts or {}
+        self.profile_ids = {}
+        self.profile_path = self.opts.get("profile_generate")
+        self.profile_counts = self.opts.get("profile_counts")
+        self.profile_active = self.profile_path is not None or self.profile_counts is not None
         self.programs = whole.programs
         self.p = whole.programs[0]
         self.shared = self.p.shared
@@ -9620,7 +9665,61 @@ class Gen(Numbers, Text, Files, Programs):
             self.store_num(st["ret"], ("reg", "rax"), p2)
 
     # --- control flow
+    def index_profile_ifs(self, p):
+        # Assign IDs in source/AST order after the existing inlining passes,
+        # before profile-guided emission can visit branches in a different order.
+        # A shared inline AST node intentionally aggregates its executions.
+        for _, stmts, _, _ in p.paras:
+            for st in walk_statements(stmts or []):
+                if st["op"] == "if" and id(st) not in self.profile_ids:
+                    self.profile_ids[id(st)] = len(self.profile_ids)
+        if len(self.profile_ids) > PROFILE_MAX_SITES:
+            raise self.err("too many branch profile sites")
+
+    def profile_hit(self, site, truth):
+        offset = PROFILE_HEADER.size + PROFILE_PAIR.size * site + (0 if truth else 8)
+        # Statement boundaries have no live scratch registers; pinned registers
+        # are callee-saved. MAP_SHARED and LOCK preserve counts across fork().
+        self.e("movq BRANCH_PROFILE_PTR(%rip), %rax")
+        self.e("lock incq %d(%%rax)" % offset)
+
+    def g_if_profile(self, st, site):
+        if self.profile_path is not None:
+            lelse, lend = self.new("else"), self.new("fi")
+            self.jump(st["cond"], False, lelse)
+            self.profile_hit(site, True)
+            self.gen_stmts(st["then"])
+            self.e("jmp %s" % lend)
+            self.label(lelse)
+            self.profile_hit(site, False)
+            self.gen_stmts(st["else"])
+            self.label(lend)
+            return True
+        if site >= len(self.profile_counts):
+            raise self.err("branch profile has too few sites")
+        true, false = self.profile_counts[site]
+        # Only move a genuinely cold nonempty arm. All other IFs keep
+        # the original code generation and ordering.
+        rare_true = true + false >= 32 and 4 * true < false and st["then"]
+        rare_false = true + false >= 32 and 4 * false < true and st["else"]
+        if not (rare_true or rare_false):
+            return False
+        cold_label, join = self.new("ifcold"), self.new("ifjoin")
+        self.jump(st["cond"], bool(rare_true), cold_label)
+        self.gen_stmts(st["else"] if rare_true else st["then"])
+        self.label(join)
+        hot = self.out
+        self.out = []
+        self.label(cold_label)
+        self.gen_stmts(st["then"] if rare_true else st["else"])
+        self.e("jmp %s" % join)
+        self.cold += self.out
+        self.out = hot
+        return True
+
     def g_if(self, st):
+        if self.profile_active and self.g_if_profile(st, self.profile_ids[id(st)]):
+            return
         lelse = self.new("else")
         self.jump(st["cond"], False, lelse)
         self.gen_stmts(st["then"])
@@ -10439,10 +10538,16 @@ class Gen(Numbers, Text, Files, Programs):
                              for p in self.programs for x in p.paras for st in walk_statements(x[1] or []))
         if self.uses_args:
             self.e("movq %rsp, ARGS(%rip)")
+        if self.profile_path is not None:
+            self.e("call _cob_profile_init")
         for n, p in enumerate(self.programs):
             self.program(p, n)
+        if self.profile_counts is not None and len(self.profile_counts) != len(self.profile_ids):
+            raise self.err("branch profile site count differs")
         if self.debug:
             self.e(".loc 1 0")  # cobasm's own routines have no line
+        if self.profile_path is not None:
+            self.emit_profile_init()
         self.emit_helpers()
         if self.file_blocks:
             self.out += FILE_HELPERS.split("\n")
@@ -10459,6 +10564,9 @@ class Gen(Numbers, Text, Files, Programs):
                  "DBUF:\t.skip 4096", "DLEN:\t.skip 8",
                  *self.room(),
                  "", '.section .note.GNU-stack,"",@progbits', ""]
+        if self.profile_path is not None:
+            tail[tail.index("DLEN:\t.skip 8") + 1:tail.index("DLEN:\t.skip 8") + 1] = [
+                ".balign 8", "BRANCH_PROFILE_PTR:\t.skip 8"]
         if self.debug:
             self.out[1:1] = ['\t.file %d "%s"' % (k + 1, f.replace("\\", "\\\\").replace('"', '\\"'))
                              for k, f in enumerate(self.source_files)]
@@ -10477,6 +10585,8 @@ class Gen(Numbers, Text, Files, Programs):
             self.inline_binary_leaves()
         if self.opts.get("inline_single_use") and not self.modern and not self.linear:
             self.inline_binary_single_use()
+        if self.profile_active:
+            self.index_profile_ifs(p)
         if n:
             self.out.append("")
             self.out.append("# program %s" % p.program_id)
@@ -10535,6 +10645,61 @@ class Gen(Numbers, Text, Files, Programs):
             self.cold = []
         if n:
             self.end_program(n)
+
+    def emit_profile_init(self):
+        # One newly created 0600 file, never overwrite another file. The shared
+        # mapping is readable after a forked server is stopped, even via SIGKILL.
+        # No libc, no runtime counter flush, no input bytes written.
+        count = len(self.profile_ids)
+        length = PROFILE_HEADER.size + count * PROFILE_PAIR.size
+        header = PROFILE_HEADER.pack(PROFILE_MAGIC, self.opts["profile_key"], count)
+        path = self.lit(os.fsencode(self.profile_path) + b"\0")
+        head = self.lit(header)
+        error = b"cobasm: cannot create branch profile\n"
+        msg = self.lit(error)
+        fail = self.new("proffail")
+        self.label("_cob_profile_init")
+        self.e("movl $257, %eax")  # openat
+        self.e("movq $-100, %rdi")
+        self.e("leaq %s(%%rip), %%rsi" % path)
+        self.e("movl $194, %edx")  # O_RDWR | O_CREAT | O_EXCL
+        self.e("movl $384, %r10d")  # 0600
+        self.e("syscall")
+        self.e("testq %rax, %rax")
+        self.e("js %s" % fail)
+        self.e("movq %rax, %r8")  # fd
+        self.e("movq %rax, %rdi")
+        self.e("movq $%d, %%rsi" % length)
+        self.e("movl $77, %eax")  # ftruncate
+        self.e("syscall")
+        self.e("testq %rax, %rax")
+        self.e("js %s" % fail)
+        self.e("xorl %edi, %edi")
+        self.e("movl $3, %edx")  # PROT_READ | PROT_WRITE
+        self.e("movl $1, %r10d")  # MAP_SHARED
+        self.e("xorl %r9d, %r9d")
+        self.e("movl $9, %eax")  # mmap
+        self.e("syscall")
+        self.e("cmpq $-4095, %rax")
+        self.e("jae %s" % fail)
+        self.e("movq %rax, BRANCH_PROFILE_PTR(%rip)")
+        self.e("movq %rax, %rdi")
+        self.e("leaq %s(%%rip), %%rsi" % head)
+        self.e("movl $%d, %%ecx" % PROFILE_HEADER.size)
+        self.e("rep movsb")
+        self.e("movq %r8, %rdi")
+        self.e("movl $3, %eax")  # close fd, mapping retains the file
+        self.e("syscall")
+        self.e("ret")
+        self.label(fail)
+        self.e("movl $1, %eax")
+        self.e("movl $2, %edi")
+        self.e("leaq %s(%%rip), %%rsi" % msg)
+        self.e("movl $%d, %%edx" % len(error))
+        self.e("syscall")
+        self.e("movl $231, %eax")
+        self.e("movl $125, %edi")
+        self.e("syscall")
 
     def program_end(self):
         self.label("_cob_exit")
@@ -11042,7 +11207,7 @@ def find_recursion(programs):
 
 def compile_source(text, free=False, opts=None, folders=("",), more=()):
     """The assembly of a program. `more` is the other source files it is made of: (name, text)"""
-    opts = opts or {}
+    opts = dict(opts or {})
     parts = []
     for name, src in [(None, text)] + list(more):
         directives = Directives({k.upper(): v for k, v in opts.get("define", {}).items()})
@@ -11050,6 +11215,12 @@ def compile_source(text, free=False, opts=None, folders=("",), more=()):
         here = [os.path.dirname(name)] if name else []
         toks = Library(here + list(folders), free, directives).expand(toks)
         parts += [constants(part) for part in programs(toks)]
+    if opts.get("profile_generate") is not None or opts.get("profile_use") is not None:
+        if opts.get("profile_generate") is not None and opts.get("profile_use") is not None:
+            raise CobolError("choose profile generation or profile use, not both")
+        opts["profile_key"] = branch_profile_key(parts, opts)
+        if opts.get("profile_use") is not None:
+            opts["profile_counts"] = read_branch_profile(opts["profile_use"], opts["profile_key"])
     names = []
     for part in parts:
         for k, t in enumerate(part):
@@ -11092,6 +11263,11 @@ def main(argv=None):
                     help="inline small leaf PERFORM-once paragraphs in binary-only programs")
     ap.add_argument("--inline-single-use", action="store_true",
                     help="inline bounded nonrecursive single-site PERFORM-once paragraphs in binary-only programs")
+    profile = ap.add_mutually_exclusive_group()
+    profile.add_argument("--profile-generate", metavar="FILE",
+                         help="record shared IF arm counts in a new private runtime file")
+    profile.add_argument("--profile-use", metavar="FILE",
+                         help="place cold IF arms out of line using a matching training profile")
     ap.add_argument("--version", action="version", version="cobasm " + __version__)
     a = ap.parse_args(argv)
     with open(a.source, encoding="latin-1") as f:
@@ -11108,6 +11284,8 @@ def main(argv=None):
         asm = compile_source(text, a.free, {"epoll_spin": a.epoll_spin, "define": define,
                                               "dense_evaluate": a.dense_evaluate, "inline_leaves": a.inline_leaves,
                                               "inline_single_use": a.inline_single_use,
+                                              "profile_generate": os.path.abspath(a.profile_generate) if a.profile_generate else None,
+                                              "profile_use": a.profile_use,
                                               "debug": a.source if a.g else None},
                              [os.path.dirname(a.source)] + a.I, more)
     except CobolError as ex:
