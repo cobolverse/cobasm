@@ -79,6 +79,45 @@ runs from an empty (`scratch`) image.
   COBOL, a backtrace names the paragraphs, and `perf annotate` shows which statement is slow. The
   code is the same with and without it.
 
+## Profile-guided IF layout (experimental)
+
+The opt-in branch profiler records **counts**, not values, requests or
+responses. Compile a training executable, exercise representative inputs,
+stop all its processes, and compile the same program again:
+
+```sh
+python3 cobasm.py job.cbl --profile-generate /tmp/job-branches.prof -o job-train
+./job-train
+python3 cobasm.py job.cbl --profile-use /tmp/job-branches.prof -o job
+```
+
+Use a new filename for each training run. The training executable creates the
+file with exclusive creation and mode 0600 and refuses to overwrite existing
+files. A shared Linux mmap and atomic counters also let forked worker
+processes contribute; it remains readable after the workers are stopped
+even if they do not terminate normally. The profile contains only the
+format/version, source/compiler/options fingerprint and two 64-bit execution
+counts for each IF site. Keep profiles private: even aggregate counts can
+disclose workload patterns. Do not run a training binary in production.
+
+Both commands must use the **same compiler revision, expanded source and
+other optimization flags**. Profiles from different source/options or
+truncated files are rejected. Profiles deliberately do not combine runs
+or use runtime input values to specialize semantics. The optimized binary
+has no counter instrumentation and does not need the file at runtime.
+At sites with at least 32 executions and a more than 4:1 arm imbalance, the
+compiler moves a nonempty cold arm behind the paragraph, leaves the hot arm
+as fall-through, and jumps back to the original join. All other IFs preserve
+their normal layout. Inlining and dense EVALUATE remain independently
+opt-in. No condition is reordered within a logical expression, and either
+arm may still execute on different inputs.
+
+Tests: `python3 tests/branch_profile.py` trains/rebuilds the existing test
+programs, checks debug assembly, changes input after training, rejects a
+stale/truncated profile and verifies shared fork counts. Use the clean
+paired timings in [cobol-bench](https://github.com/cobolverse/cobol-bench)
+to decide whether the layout is beneficial for a particular workload.
+
 ## The COBOL it takes
 
 Fixed or free format, one or more programs in one or more files, `COPY` (with `REPLACING`),

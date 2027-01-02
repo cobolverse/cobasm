@@ -14,6 +14,8 @@ jobs:
         run: python3 tests/run.py -v
       - name: Compile and run with optional dispatch and inlining optimizations
         run: python3 tests/run.py -v --dense-evaluate --inline-leaves --inline-single-use
+      - name: Profile guided branch layout, all programs and forked counters
+        run: python3 tests/branch_profile.py
       - name: The HTCPCP pot compiles to a static binary that answers
         run: |
           python3 cobasm.py examples/pot.cbl -o pot
